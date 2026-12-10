@@ -29,7 +29,7 @@ public class ProjectController {
     /** POST /api/projects — tạo mới. Trả 201 Created + header Location. */
     @PostMapping
     public ResponseEntity<ProjectResponse> create(@Valid @RequestBody ProjectRequest request,
-                                                  UriComponentsBuilder uriBuilder) {
+            UriComponentsBuilder uriBuilder) {
         ProjectResponse created = projectService.create(request);
         URI location = uriBuilder.path("/api/projects/{id}")
                 .buildAndExpand(created.id())
@@ -39,11 +39,12 @@ public class ProjectController {
 
     /**
      * GET /api/projects — danh sách, có thể lọc theo status và keyword.
-     * Ví dụ: /api/projects?status=ACTIVE&keyword=portal
+     * Ví dụ: /api/projects?status=ACTIVE&keyword=portal---- needs update on users
+     * owned projects fetching
      */
     @GetMapping
     public List<ProjectResponse> search(@RequestParam(required = false) ProjectStatus status,
-                                        @RequestParam(required = false) String keyword) {
+            @RequestParam(required = false) String keyword) {
         return projectService.search(status, keyword);
     }
 
@@ -53,10 +54,13 @@ public class ProjectController {
         return projectService.getById(id);
     }
 
-    /** PUT /api/projects/{id} or PATCH /api/projects/{id} — cập nhật. Trả 404 nếu id không tồn tại. */
-    @RequestMapping(value = "/{id}", method = {RequestMethod.PUT, RequestMethod.PATCH})
+    /**
+     * PUT /api/projects/{id} or PATCH /api/projects/{id} — cập nhật. Trả 404 nếu id
+     * không tồn tại.
+     */
+    @RequestMapping(value = "/{id}", method = { RequestMethod.PUT, RequestMethod.PATCH })
     public ProjectResponse update(@PathVariable Long id,
-                                  @RequestBody ProjectRequest request) {
+            @RequestBody ProjectRequest request) {
         return projectService.update(id, request);
     }
 

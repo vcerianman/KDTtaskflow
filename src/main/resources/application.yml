@@ -46,3 +46,8 @@ cloudinary:
     api-key: ${CLOUDINARY_API_KEY:}
     api-secret: ${CLOUDINARY_API_SECRET:}
     upload-preset: ${CLOUDINARY_UPLOAD_PRESET:}
+
+groq:
+    api-key: ${GROQ_API_KEY:}
+    api-url: ${GROQ_API_URL:https://api.groq.com/openai/v1/chat/completions}
+    model: ${GROQ_MODEL:llama-3.1-8b-instant}

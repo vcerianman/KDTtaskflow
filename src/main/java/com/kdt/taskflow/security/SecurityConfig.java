@@ -50,6 +50,7 @@ public class SecurityConfig {
                         .hasAnyRole("MEMBER", "MANAGER", "ADMIN", "GOD", "BLOCKED")
                         .requestMatchers("/api/notifications/**")
                         .hasAnyRole("MEMBER", "MANAGER", "ADMIN", "GOD", "BLOCKED")
+                        .requestMatchers("/api/chat/**").hasAnyRole("MEMBER", "MANAGER", "ADMIN", "GOD")
                         .requestMatchers("/api/admin/**").hasAnyRole("ADMIN", "GOD")
                         .anyRequest().hasAnyRole("MEMBER", "MANAGER", "ADMIN", "GOD"))
                 .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
