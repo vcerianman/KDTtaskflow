@@ -36,7 +36,7 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 class ChatServiceImplTest {
 
     private static final String GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
-    private static final String GROQ_MODEL = "llama-3.1-8b-instant";
+    private static final String GROQ_MODEL = "openai/gpt-oss-20b";
     private static final String GROQ_KEY = "gsk_test_key";
 
     private UserMapper userMapper;

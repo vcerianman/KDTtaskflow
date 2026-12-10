@@ -17,7 +17,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
@@ -47,7 +46,7 @@ public class ChatServiceImpl implements ChatService {
     static final int MAX_MESSAGE_CHARS = 350;
     static final int MAX_REQUESTS_PER_MINUTE = 10;
     private static final Duration RATE_LIMIT_WINDOW = Duration.ofMinutes(1);
-    private static final int GROQ_MAX_TOKENS = 200;
+    private static final int GROQ_MAX_TOKENS = 350;
 
     private static final Map<String, String> PUBLIC_ROUTES = Map.ofEntries(
             Map.entry("/", "Go to Home"),
@@ -99,7 +98,7 @@ public class ChatServiceImpl implements ChatService {
             ObjectMapper objectMapper,
             @Value("${groq.api-key:}") String groqApiKey,
             @Value("${groq.api-url:https://api.groq.com/openai/v1/chat/completions}") String groqApiUrl,
-            @Value("${groq.model:llama-3.1-8b-instant}") String groqModel) {
+            @Value("${groq.model:openai/gpt-oss-20b}") String groqModel) {
         this(userMapper, objectMapper, createDefaultRestClient(), Clock.systemUTC(), groqApiKey, groqApiUrl, groqModel);
     }
 
@@ -384,49 +383,52 @@ public class ChatServiceImpl implements ChatService {
         payload.put("messages", messages);
         payload.put("temperature", 0.2);
         payload.put("max_tokens", GROQ_MAX_TOKENS);
+        if (groqModel != null && groqModel.startsWith("openai/gpt-oss")) {
+            payload.put("reasoning_effort", "low");
+        }
         payload.put("response_format", Map.of("type", "json_object"));
 
         try {
-            ResponseEntity<Map<String, Object>> response = restClient.post()
+            ResponseEntity<JsonNode> response = restClient.post()
                     .uri(groqApiUrl)
                     .contentType(MediaType.APPLICATION_JSON)
                     .header("Authorization", "Bearer " + groqApiKey.trim())
                     .body(payload)
                     .retrieve()
-                    .toEntity(new ParameterizedTypeReference<>() {});
+                    .toEntity(JsonNode.class);
 
-            Map<String, Object> body = response.getBody();
-            if (body == null) {
+            JsonNode body = response.getBody();
+            if (body == null || body.isNull()) {
                 throw new IllegalStateException("Empty response from Groq API");
             }
 
-            Object choicesObj = body.get("choices");
-            if (!(choicesObj instanceof List<?> choices) || choices.isEmpty()) {
+            JsonNode choices = body.get("choices");
+            if (choices == null || !choices.isArray() || choices.isEmpty()) {
                 throw new IllegalStateException("Groq API returned no choices");
             }
 
-            Object firstChoice = choices.get(0);
-            if (!(firstChoice instanceof Map<?, ?> choiceMap)) {
-                throw new IllegalStateException("Unexpected choice format from Groq API");
-            }
-
-            Object messageObj = choiceMap.get("message");
-            if (!(messageObj instanceof Map<?, ?> messageMap) || messageMap.get("content") == null) {
+            JsonNode contentNode = choices.get(0).path("message").path("content");
+            if (contentNode.isMissingNode() || contentNode.isNull()) {
                 throw new IllegalStateException("Groq API choice contained no message content");
             }
 
-            return messageMap.get("content").toString();
+            return contentNode.asText();
         } catch (RestClientResponseException ex) {
-            log.error("Groq API failed with status {}: {}", ex.getStatusCode(), ex.getResponseBodyAsString());
+            String responseBody = ex.getResponseBodyAsString();
+            log.error("Groq API failed with status {}: {}", ex.getStatusCode(), responseBody);
             if (ex.getStatusCode().value() == 429) {
                 throw new RateLimitExceededException("AI assistant is temporarily busy. Please try again shortly.");
             }
-            throw new IllegalStateException("AI chat service unavailable");
+            String groqDetail = extractGroqErrorMessage(responseBody);
+            String msg = groqDetail != null
+                    ? "AI chat service error (Groq " + ex.getStatusCode().value() + "): " + groqDetail
+                    : "AI chat service unavailable (Groq " + ex.getStatusCode().value() + ")";
+            throw new IllegalStateException(msg);
         } catch (RateLimitExceededException ex) {
             throw ex;
         } catch (Exception ex) {
             log.error("Unexpected error calling Groq API", ex);
-            throw new IllegalStateException("AI chat service unavailable");
+            throw new IllegalStateException("AI chat service unavailable: " + ex.getMessage());
         }
     }
 
@@ -539,6 +541,25 @@ public class ChatServiceImpl implements ChatService {
             return null;
         }
         return val;
+    }
+
+    private String extractGroqErrorMessage(String responseBody) {
+        if (responseBody == null || responseBody.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode root = objectMapper.readTree(responseBody);
+            JsonNode messageNode = root.path("error").path("message");
+            if (!messageNode.isMissingNode() && !messageNode.isNull()) {
+                String msg = messageNode.asText();
+                if (msg != null && !msg.isBlank()) {
+                    return msg.trim();
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall back to generic status message when body is not JSON
+        }
+        return null;
     }
 
     private String sanitizeForLog(String value) {
