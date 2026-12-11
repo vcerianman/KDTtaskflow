@@ -179,7 +179,7 @@ class ChatServiceImplTest {
                 new ProjectResponse(6L, "Mobile App 6 (should be truncated)", "Huge description 6", ProjectStatus.ARCHIVED, "owner6",
                         null, null, OffsetDateTime.now(), OffsetDateTime.now())
         );
-        when(projectService.searchForUser(42L, "Mobile App")).thenReturn(projects);
+        when(projectService.searchForUser(42L, null)).thenReturn(projects);
 
         AtomicReference<String> firstCallBody = new AtomicReference<>();
         AtomicReference<String> secondCallBody = new AtomicReference<>();
@@ -269,7 +269,7 @@ class ChatServiceImplTest {
     void chatExecutesSearchTasksToolCall() throws Exception {
         User member = makeUser(42L, "alice", UserRole.MEMBER);
         when(userMapper.findByUsername("alice")).thenReturn(Optional.of(member));
-        when(taskService.searchForUser(42L, "login")).thenReturn(List.of(
+        when(taskService.searchForUser(42L, null)).thenReturn(List.of(
                 new TaskResponse(99L, 1L, "Fix login bug", "Long task description",
                         TaskStatus.IN_PROGRESS, TaskPriority.HIGH, "alice", "kdt",
                         LocalDate.of(2026, 12, 15), OffsetDateTime.now(), OffsetDateTime.now())
@@ -409,7 +409,7 @@ class ChatServiceImplTest {
         User member = makeUser(42L, "alice", UserRole.MEMBER);
         when(userMapper.findByUsername("alice")).thenReturn(Optional.of(member));
 
-        when(userService.search(null, null, "dev")).thenReturn(List.of(
+        when(userService.search(null, null, null)).thenReturn(List.of(
                 new UserResponse(1L, "dev1", "dev1@example.com", "Dev One", List.of("bio"), List.of("1"),
                         UserRole.MEMBER, UserStatus.ACTIVE, "https://res.cloudinary.com/x/a.png", null, null, null,
                         false, OffsetDateTime.now(), OffsetDateTime.now()),
@@ -650,7 +650,7 @@ class ChatServiceImplTest {
     void chatRecoversGracefullyIfFinalSummaryHitsNoToolsError() {
         User alice = makeUser(42L, "alice", UserRole.MEMBER);
         when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
-        when(taskService.searchForUser(42L, "Eternally")).thenReturn(List.of(
+        when(taskService.searchForUser(42L, null)).thenReturn(List.of(
                 new TaskResponse(3L, 1L, "Eternally...", "desc", TaskStatus.IN_PROGRESS, TaskPriority.URGENT,
                         "KDT", "Khanig", null, OffsetDateTime.now(), OffsetDateTime.now())
         ));
@@ -679,6 +679,114 @@ class ChatServiceImplTest {
 
         assertEquals("KDT is responsible for Eternally...", res.reply());
         assertEquals("/tasks", res.route());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatFuzzyMatchesLowercaseAndSpaceSeparatedUsernameInGetUserProfile() throws Exception {
+        User kdt = makeUser(1L, "KDT", UserRole.GOD);
+        when(userMapper.findByUsername("KDT")).thenReturn(Optional.of(kdt));
+        when(userMapper.findByUsername("khanighater")).thenReturn(Optional.empty());
+        when(userService.search(null, null, null)).thenReturn(List.of(
+                new UserResponse(7L, "KhanigHater", "kh@example.com", "Khanig Hater",
+                        List.of("I hate khanig."), List.of(), UserRole.MEMBER, UserStatus.INACTIVE,
+                        null, null, null, null, false, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> secondCallBody = new AtomicReference<>();
+        String firstToolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_kh","type":"function","function":{"name":"get_user_profile","arguments":"{\\"username\\":\\"khanighater\\"}"}}]}}]}
+                """;
+        String secondFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"KhanigHater is an INACTIVE MEMBER.\\",\\"route\\":\\"/profile\\",\\"routeLabel\\":\\"Go to Profile\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "who is khanighater and whats their bio")), "/users", "GOD"),
+                "KDT");
+
+        assertEquals("/profile", res.route());
+        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
+        var profileNode = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
+        assertEquals("KhanigHater", profileNode.get("username").asText());
+        assertEquals("INACTIVE", profileNode.get("status").asText());
+        assertEquals("I hate khanig.", profileNode.get("about").get(0).asText());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatFiltersTasksByAssignerMeDistinctFromAssigneeMe() throws Exception {
+        User kdt = makeUser(1L, "KDT", UserRole.GOD);
+        when(userMapper.findByUsername("KDT")).thenReturn(Optional.of(kdt));
+        when(taskService.searchForUser(1L, null)).thenReturn(List.of(
+                new TaskResponse(10L, 1L, "Someone won't you make it stop", "desc", TaskStatus.IN_PROGRESS, TaskPriority.URGENT,
+                        "KDT", "Khanig", LocalDate.of(2026, 12, 12), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(11L, 1L, "Fix deployment", "desc", TaskStatus.TODO, TaskPriority.URGENT,
+                        "Khanig", "KDT", LocalDate.of(2026, 12, 13), OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> secondCallBody = new AtomicReference<>();
+        String firstToolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_by_me","type":"function","function":{"name":"search_tasks","arguments":"{\\"assigner\\":\\"me\\",\\"sortBy\\":\\"priority_desc\\"}"}}]}}]}
+                """;
+        String secondFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Fix deployment (assigned by KDT to Khanig).\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "whats the most urgent task assigned by me")), "/tasks", "GOD"),
+                "KDT");
+
+        assertEquals("/tasks", res.route());
+        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
+        var tasksArray = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
+        assertEquals(1, tasksArray.size());
+        assertEquals("Fix deployment", tasksArray.get(0).get("title").asText());
+        assertEquals("KDT", tasksArray.get(0).get("assigner").asText());
+        assertEquals("Khanig", tasksArray.get(0).get("assignee").asText());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatFuzzyMatchesProjectWithExtraFillerWords() throws Exception {
+        User alice = makeUser(42L, "alice", UserRole.MEMBER);
+        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
+        when(projectService.searchForUser(42L, null)).thenReturn(List.of(
+                new ProjectResponse(5L, "Mobile App", "iOS and Android client", ProjectStatus.ACTIVE, "alice",
+                        null, LocalDate.of(2026, 12, 30), OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> secondCallBody = new AtomicReference<>();
+        String firstToolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_fp","type":"function","function":{"name":"search_projects","arguments":"{\\"query\\":\\"Mobile App project\\"}"}}]}}]}
+                """;
+        String secondFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Mobile App is ACTIVE.\\",\\"route\\":\\"/projects\\",\\"routeLabel\\":\\"Go to Projects\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+
+        chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "status of Mobile App project")), "/home", "MEMBER"),
+                "alice");
+
+        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
+        var projArray = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
+        assertEquals(1, projArray.size());
+        assertEquals("Mobile App", projArray.get(0).get("name").asText());
         mockServer.verify();
     }
 
