@@ -47,6 +47,7 @@ import static org.springframework.test.web.client.ExpectedCount.manyTimes;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withBadRequest;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 class ChatServiceImplTest {
@@ -245,11 +246,8 @@ class ChatServiceImplTest {
         assertEquals("auto", firstNode.get("tool_choice").asText());
         assertFalse(firstNode.has("response_format"));
 
-        // Verify Call 2 has response_format: json_object, NO tools, and compact tool result (<=5 items, no descriptions)
+        // Verify Call 2 includes tool result (<=5 items, includes owner, no description)
         var secondNode = objectMapper.readTree(secondCallBody.get());
-        assertFalse(secondNode.has("tools"));
-        assertEquals("json_object", secondNode.get("response_format").get("type").asText());
-
         var secondMsgs = secondNode.get("messages");
         var toolMsg = secondMsgs.get(secondMsgs.size() - 1);
         assertEquals("tool", toolMsg.get("role").asText());
@@ -260,9 +258,9 @@ class ChatServiceImplTest {
         assertEquals(1, toolResultArray.get(0).get("id").asInt());
         assertEquals("Mobile App 1", toolResultArray.get(0).get("name").asText());
         assertEquals("ACTIVE", toolResultArray.get(0).get("status").asText());
+        assertEquals("owner1", toolResultArray.get(0).get("owner").asText());
         assertEquals("2026-12-20", toolResultArray.get(0).get("deadline").asText());
         assertFalse(toolResultArray.get(0).has("description"));
-        assertFalse(toolResultArray.get(0).has("owner"));
 
         mockServer.verify();
     }
@@ -527,6 +525,160 @@ class ChatServiceImplTest {
         assertEquals(3L, notifNode.get("unreadCount").asLong());
         assertEquals(1, notifNode.get("notifications").size());
         assertEquals("POST_REPLY", notifNode.get("notifications").get(0).get("type").asText());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatSearchTasksIncludesAssigneeAndSortsMostUrgentActiveFirst() throws Exception {
+        User alice = makeUser(42L, "alice", UserRole.MEMBER);
+        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
+        when(taskService.searchForUser(42L, "")).thenReturn(List.of(
+                new TaskResponse(1L, 1L, "Old Done Urgent", "desc", TaskStatus.DONE, TaskPriority.URGENT,
+                        "bob", "kdt", LocalDate.of(2026, 12, 1), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(2L, 1L, "Low Task", "desc", TaskStatus.TODO, TaskPriority.LOW,
+                        "bob", "kdt", LocalDate.of(2026, 12, 2), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(3L, 1L, "Eternally...", "desc", TaskStatus.IN_PROGRESS, TaskPriority.URGENT,
+                        "KDT", "Khanig", LocalDate.of(2026, 12, 12), OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> secondCallBody = new AtomicReference<>();
+        String firstToolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_u_task","type":"function","function":{"name":"search_tasks","arguments":"{\\"query\\":\\"\\",\\"sortBy\\":\\"priority_desc\\"}"}}]}}]}
+                """;
+        String secondFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Eternally... is the most urgent task (assigned to KDT).\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "give me the most urgent task and who is responsible")), "/tasks", "MEMBER"),
+                "alice");
+
+        assertEquals("/tasks", res.route());
+        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
+        var tasksArray = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
+        assertEquals(3, tasksArray.size());
+        assertEquals("Eternally...", tasksArray.get(0).get("title").asText());
+        assertEquals("KDT", tasksArray.get(0).get("assignee").asText());
+        assertEquals("Khanig", tasksArray.get(0).get("assigner").asText());
+        assertEquals("Old Done Urgent", tasksArray.get(2).get("title").asText());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatSearchProjectsMapsCancelledToOnHoldAndArchivedWithNote() throws Exception {
+        User alice = makeUser(42L, "alice", UserRole.MEMBER);
+        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
+        when(projectService.searchForUser(42L, "")).thenReturn(List.of(
+                new ProjectResponse(1L, "Live Project", "d", ProjectStatus.ACTIVE, "kdt",
+                        null, null, OffsetDateTime.now(), OffsetDateTime.now()),
+                new ProjectResponse(2L, "Paused Project", "d", ProjectStatus.ON_HOLD, "kdt",
+                        null, null, OffsetDateTime.now(), OffsetDateTime.now()),
+                new ProjectResponse(3L, "Old Project", "d", ProjectStatus.ARCHIVED, "kdt",
+                        null, null, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> secondCallBody = new AtomicReference<>();
+        String firstToolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_c1","type":"function","function":{"name":"search_projects","arguments":"{\\"query\\":\\"\\",\\"status\\":\\"CANCELLED\\"}"}}]}}]}
+                """;
+        String secondFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Projects use ON_HOLD/ARCHIVED: Paused Project and Old Project.\\",\\"route\\":\\"/projects\\",\\"routeLabel\\":\\"Go to Projects\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "what projects are cancelled")), "/projects", "MEMBER"),
+                "alice");
+
+        assertEquals("/projects", res.route());
+        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
+        var toolObj = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
+        assertTrue(toolObj.get("note").asText().contains("ON_HOLD"));
+        assertEquals(2, toolObj.get("projects").size());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatSearchUsersSupportsMultiRoleFilterGodAndAdmin() throws Exception {
+        User alice = makeUser(42L, "alice", UserRole.MEMBER);
+        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
+        when(userService.search(null, null, null)).thenReturn(List.of(
+                new UserResponse(1L, "KDT", "kdt@example.com", "KDT", List.of(), List.of(),
+                        UserRole.GOD, UserStatus.ACTIVE, null, null, null, null, false, OffsetDateTime.now(), OffsetDateTime.now()),
+                new UserResponse(2L, "adminUser", "a@example.com", "Admin User", List.of(), List.of(),
+                        UserRole.ADMIN, UserStatus.ACTIVE, null, null, null, null, false, OffsetDateTime.now(), OffsetDateTime.now()),
+                new UserResponse(3L, "Khanig", "k@example.com", "Khanig", List.of(), List.of(),
+                        UserRole.MEMBER, UserStatus.ACTIVE, null, null, null, null, false, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> secondCallBody = new AtomicReference<>();
+        String firstToolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_r1","type":"function","function":{"name":"search_users","arguments":"{\\"role\\":\\"GOD,ADMIN\\"}"}}]}}]}
+                """;
+        String secondFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"GOD: KDT. ADMIN: adminUser.\\",\\"route\\":\\"/users\\",\\"routeLabel\\":\\"Go to Users\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "What users are god and admin role")), "/users", "MEMBER"),
+                "alice");
+
+        assertEquals("/users", res.route());
+        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
+        var usersArray = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
+        assertEquals(2, usersArray.size());
+        assertEquals("KDT", usersArray.get(0).get("username").asText());
+        assertEquals("adminUser", usersArray.get(1).get("username").asText());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatRecoversGracefullyIfFinalSummaryHitsNoToolsError() {
+        User alice = makeUser(42L, "alice", UserRole.MEMBER);
+        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
+        when(taskService.searchForUser(42L, "Eternally")).thenReturn(List.of(
+                new TaskResponse(3L, 1L, "Eternally...", "desc", TaskStatus.IN_PROGRESS, TaskPriority.URGENT,
+                        "KDT", "Khanig", null, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        String round1Tool = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"search_tasks","arguments":"{\\"query\\":\\"Eternally\\"}"}}]}}]}
+                """;
+        String round2Tool = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c2","type":"function","function":{"name":"search_tasks","arguments":"{\\"query\\":\\"Eternally\\"}"}}]}}]}
+                """;
+        String badRequestBody = """
+                {"error":{"message":"ai called a tool, but no tools"}}
+                """;
+        String fallbackSuccess = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"KDT is responsible for Eternally...\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(round1Tool, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(round2Tool, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withBadRequest().body(badRequestBody).contentType(MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(fallbackSuccess, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "who is responsible for that task")), "/tasks", "MEMBER"),
+                "alice");
+
+        assertEquals("KDT is responsible for Eternally...", res.reply());
+        assertEquals("/tasks", res.route());
         mockServer.verify();
     }
 

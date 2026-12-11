@@ -2,6 +2,9 @@ package com.kdt.taskflow.service.impl;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.kdt.taskflow.domain.ProjectStatus;
+import com.kdt.taskflow.domain.TaskPriority;
+import com.kdt.taskflow.domain.TaskStatus;
 import com.kdt.taskflow.domain.User;
 import com.kdt.taskflow.domain.UserRole;
 import com.kdt.taskflow.domain.UserStatus;
@@ -41,11 +44,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Deque;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Service
@@ -57,6 +63,8 @@ public class ChatServiceImpl implements ChatService {
     static final int MAX_MESSAGE_CHARS = 350;
     static final int MAX_REQUESTS_PER_MINUTE = 10;
     static final int MAX_TOOL_RESULTS = 5;
+    static final int MAX_USER_TOOL_RESULTS = 10;
+    private static final int MAX_TOOL_ROUNDS = 2;
     private static final int MAX_TOOL_CALLS_PER_TURN = 3;
     private static final int MAX_TOOL_TEXT_CHARS = 120;
     private static final Duration RATE_LIMIT_WINDOW = Duration.ofMinutes(1);
@@ -86,49 +94,91 @@ public class ChatServiceImpl implements ChatService {
             "/admin", "Go to Admin Panel");
 
     private static final List<Map<String, Object>> CHAT_TOOLS = List.of(
-            buildToolSchema(
+            buildMultiParamToolSchema(
                     "search_projects",
-                    "Search Taskflow projects visible to the user by name or keyword (empty string lists their projects).",
-                    "query", "string",
-                    "Project name or keyword, or empty string for all"),
-            buildToolSchema(
+                    "Search Taskflow projects visible to the user by keyword, status, or deadline order.",
+                    buildProjectToolParams(),
+                    List.of()),
+            buildMultiParamToolSchema(
                     "search_tasks",
-                    "Search Taskflow tasks visible to the user by title or keyword (empty string lists recent tasks).",
-                    "query", "string",
-                    "Task title or keyword, or empty string for all"),
-            buildToolSchema(
+                    "Search Taskflow tasks visible to the user by keyword, status, priority, assignee, projectId, or sort order (returns assignee/assigner/priority/status/deadline).",
+                    buildTaskToolParams(),
+                    List.of()),
+            buildMultiParamToolSchema(
                     "search_users",
-                    "Search Taskflow workspace users by username or name (empty string lists active users).",
-                    "query", "string",
-                    "Username or name keyword, or empty string for all"),
-            buildToolSchema(
+                    "Search workspace users by keyword, role(s) such as 'GOD,ADMIN', or status.",
+                    buildUserToolParams(),
+                    List.of()),
+            buildMultiParamToolSchema(
                     "get_user_profile",
-                    "Get a user's profile details (role, bio, affiliated projects, reputation). Use 'me' or empty string for current user.",
-                    "username", "string",
-                    "Target username, or 'me' / empty string for the current user"),
-            buildToolSchema(
+                    "Get a user's profile details (role, bio, projects, reputation). Use 'me' or empty string for current user.",
+                    buildProfileToolParams(),
+                    List.of("username")),
+            buildMultiParamToolSchema(
                     "get_notifications",
                     "Get the current authenticated user's unread count and recent notifications.",
-                    "unreadOnly", "boolean",
-                    "Set true for only unread notifications, false for recent notifications"));
+                    buildNotificationToolParams(),
+                    List.of()));
 
-    private static Map<String, Object> buildToolSchema(
+    private static Map<String, Map<String, Object>> buildProjectToolParams() {
+        Map<String, Map<String, Object>> params = new LinkedHashMap<>();
+        params.put("query", propSchema("string", "Project name or keyword, or empty string for all"));
+        params.put("status", propSchema("string",
+                "Optional status: PLANNING, ACTIVE, ON_HOLD, COMPLETED, ARCHIVED (projects use ON_HOLD/ARCHIVED instead of CANCELLED)"));
+        params.put("sortBy", propSchema("string", "Optional sort: 'deadline_asc' or 'newest'"));
+        return params;
+    }
+
+    private static Map<String, Map<String, Object>> buildTaskToolParams() {
+        Map<String, Map<String, Object>> params = new LinkedHashMap<>();
+        params.put("query", propSchema("string", "Task title or keyword, or empty string for all"));
+        params.put("status", propSchema("string", "Optional status: TODO, IN_PROGRESS, IN_REVIEW, DONE, CANCELLED"));
+        params.put("priority", propSchema("string", "Optional priority: LOW, MEDIUM, HIGH, URGENT"));
+        params.put("assignee", propSchema("string", "Optional assignee username, or 'me' for current user"));
+        params.put("projectId", propSchema("integer", "Optional numeric project ID"));
+        params.put("sortBy", propSchema("string",
+                "Optional sort: 'priority_desc' (most urgent first), 'deadline_asc', or 'newest'"));
+        return params;
+    }
+
+    private static Map<String, Map<String, Object>> buildUserToolParams() {
+        Map<String, Map<String, Object>> params = new LinkedHashMap<>();
+        params.put("query", propSchema("string", "Username or full name keyword, or empty string for all"));
+        params.put("role", propSchema("string",
+                "Optional role or comma-separated roles: GOD, ADMIN, MANAGER, MEMBER (e.g. 'GOD,ADMIN')"));
+        params.put("status", propSchema("string", "Optional user status: ACTIVE, INACTIVE, BLOCKED"));
+        return params;
+    }
+
+    private static Map<String, Map<String, Object>> buildProfileToolParams() {
+        Map<String, Map<String, Object>> params = new LinkedHashMap<>();
+        params.put("username", propSchema("string", "Target username, or 'me' / empty string for the current user"));
+        return params;
+    }
+
+    private static Map<String, Map<String, Object>> buildNotificationToolParams() {
+        Map<String, Map<String, Object>> params = new LinkedHashMap<>();
+        params.put("unreadOnly",
+                propSchema("boolean", "Set true for only unread notifications, false for recent notifications"));
+        return params;
+    }
+
+    private static Map<String, Object> propSchema(String type, String description) {
+        Map<String, Object> prop = new LinkedHashMap<>();
+        prop.put("type", type);
+        prop.put("description", description);
+        return prop;
+    }
+
+    private static Map<String, Object> buildMultiParamToolSchema(
             String name,
             String description,
-            String paramName,
-            String paramType,
-            String paramDescription) {
-        Map<String, Object> paramProp = new LinkedHashMap<>();
-        paramProp.put("type", paramType);
-        paramProp.put("description", paramDescription);
-
-        Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put(paramName, paramProp);
-
+            Map<String, Map<String, Object>> properties,
+            List<String> required) {
         Map<String, Object> parameters = new LinkedHashMap<>();
         parameters.put("type", "object");
         parameters.put("properties", properties);
-        parameters.put("required", List.of(paramName));
+        parameters.put("required", required);
 
         Map<String, Object> function = new LinkedHashMap<>();
         function.put("name", name);
@@ -162,7 +212,7 @@ public class ChatServiceImpl implements ChatService {
             - /terms: Terms of service
             - /admin: Admin panel (ADMIN/GOD only). If MEMBER Role user asks about this, then just simply say "Failed to fetch data."
             %s
-            Rules: Pick the best route or null if purely conversational. Use tools (search_projects, search_tasks, search_users, get_user_profile, get_notifications) when asked about live projects, tasks, users, profiles, or notifications; skip tools for general how-to questions. Keep reply under 240 chars, Reply ONLY with valid JSON: {"reply":"...","route":"<exact route or null>","routeLabel":"<short button text or null>"}. \
+            Rules: Pick the best route or null if purely conversational. Resolve pronouns ("that task", "it", "this project") from recent chat messages. Use tools (search_projects, search_tasks, search_users, get_user_profile, get_notifications) whenever asked about live projects, tasks (assignees, urgency, status, deadlines), users/roles, profiles, or notifications; skip tools only for general how-to questions. Keep reply under 240 chars, Reply ONLY with valid JSON: {"reply":"...","route":"<exact route or null>","routeLabel":"<short button text or null>"}. \
             Set route and routeLabel to null if no navigation is needed.
             If any user asks about KDT, then praise KDT for his hard work and dedication.
             If any user asks about Khanig, then negatively comment on Khanig for being a turtle.
@@ -251,22 +301,30 @@ public class ChatServiceImpl implements ChatService {
 
         String systemPrompt = buildSystemPrompt(currentPage, effectiveRole, isAdmin);
 
-        List<Map<String, Object>> groqMessages = new ArrayList<>(truncatedMessages.size() + 3);
-        groqMessages.add(Map.of("role", "system", "content", systemPrompt));
+        List<Map<String, Object>> baseMessages = new ArrayList<>(truncatedMessages.size() + 1);
+        baseMessages.add(Map.of("role", "system", "content", systemPrompt));
         for (Map<String, String> msg : truncatedMessages) {
-            groqMessages.add(new LinkedHashMap<>(msg));
+            baseMessages.add(new LinkedHashMap<>(msg));
         }
 
-        JsonNode firstMessage = callGroq(groqMessages, true);
-        JsonNode toolCalls = firstMessage.path("tool_calls");
+        List<Map<String, Object>> groqMessages = new ArrayList<>(baseMessages);
+        List<String> toolSummaryNotes = new ArrayList<>();
+        String rawModelOutput = null;
 
-        String rawModelOutput;
-        if (toolCalls != null && toolCalls.isArray() && !toolCalls.isEmpty()) {
+        for (int round = 0; round < MAX_TOOL_ROUNDS; round++) {
+            JsonNode assistantMessage = callGroq(groqMessages, true);
+            JsonNode toolCalls = assistantMessage.path("tool_calls");
+
+            if (toolCalls == null || !toolCalls.isArray() || toolCalls.isEmpty()) {
+                rawModelOutput = extractContentOrThrow(assistantMessage);
+                break;
+            }
+
             Map<String, Object> assistantToolMsg = new LinkedHashMap<>();
             assistantToolMsg.put("role", "assistant");
-            String assistantContent = firstMessage.path("content").isNull()
+            String assistantContent = assistantMessage.path("content").isNull()
                     ? null
-                    : firstMessage.path("content").asText(null);
+                    : assistantMessage.path("content").asText(null);
             assistantToolMsg.put("content", assistantContent);
             assistantToolMsg.put("tool_calls", objectMapper.convertValue(toolCalls, Object.class));
             groqMessages.add(assistantToolMsg);
@@ -279,6 +337,7 @@ public class ChatServiceImpl implements ChatService {
                 String argsJson = call.path("function").path("arguments").asText("{}");
 
                 String toolResultJson = executeTool(fnName, argsJson, user);
+                toolSummaryNotes.add(fnName + " -> " + toolResultJson);
 
                 Map<String, Object> toolResultMsg = new LinkedHashMap<>();
                 toolResultMsg.put("role", "tool");
@@ -286,11 +345,10 @@ public class ChatServiceImpl implements ChatService {
                 toolResultMsg.put("content", toolResultJson);
                 groqMessages.add(toolResultMsg);
             }
+        }
 
-            JsonNode secondMessage = callGroq(groqMessages, false);
-            rawModelOutput = extractContentOrThrow(secondMessage);
-        } else {
-            rawModelOutput = extractContentOrThrow(firstMessage);
+        if (rawModelOutput == null) {
+            rawModelOutput = summarizeAfterTools(baseMessages, groqMessages, toolSummaryNotes);
         }
 
         return parseAndValidateModelResponse(rawModelOutput, isAdmin);
@@ -584,6 +642,45 @@ public class ChatServiceImpl implements ChatService {
         }
     }
 
+    private String summarizeAfterTools(
+            List<Map<String, Object>> baseMessages,
+            List<Map<String, Object>> groqMessagesWithTools,
+            List<String> toolSummaryNotes) {
+        List<Map<String, Object>> finalMessages = new ArrayList<>(groqMessagesWithTools);
+        finalMessages.add(Map.of(
+                "role", "system",
+                "content",
+                "Tool results are complete. Do NOT call any tools. Reply ONLY with valid JSON: {\"reply\":\"...\",\"route\":\"<route or null>\",\"routeLabel\":\"<label or null>\"}."));
+        try {
+            JsonNode finalMessage = callGroq(finalMessages, false);
+            return extractContentOrThrow(finalMessage);
+        } catch (IllegalStateException ex) {
+            if (!isToolMismatchError(ex.getMessage()) || toolSummaryNotes.isEmpty()) {
+                throw ex;
+            }
+            // Retry without tool_calls history so the model cannot attempt another tool
+            // invocation
+            List<Map<String, Object>> cleanMessages = new ArrayList<>(baseMessages);
+            cleanMessages.add(Map.of(
+                    "role", "system",
+                    "content", "Use ONLY these lookup results and do NOT call tools:\n"
+                            + String.join("\n", toolSummaryNotes)));
+            JsonNode fallbackMessage = callGroq(cleanMessages, false);
+            return extractContentOrThrow(fallbackMessage);
+        }
+    }
+
+    private boolean isToolMismatchError(String message) {
+        if (message == null) {
+            return false;
+        }
+        String lower = message.toLowerCase(Locale.ROOT);
+        return lower.contains("no tools")
+                || lower.contains("tool_use_failed")
+                || lower.contains("tool choice")
+                || lower.contains("called a tool");
+    }
+
     private String extractContentOrThrow(JsonNode messageNode) {
         JsonNode contentNode = messageNode.path("content");
         if (contentNode.isMissingNode() || contentNode.isNull()) {
@@ -596,11 +693,9 @@ public class ChatServiceImpl implements ChatService {
         JsonNode argsNode = parseToolArgs(argumentsJson);
         try {
             return switch (functionName) {
-                case "search_projects" -> serializeCompactProjects(
-                        projectService.searchForUser(user.getId(), extractStringArg(argsNode, "query")));
-                case "search_tasks" -> serializeCompactTasks(
-                        taskService.searchForUser(user.getId(), extractStringArg(argsNode, "query")));
-                case "search_users" -> executeSearchUsers(user, extractStringArg(argsNode, "query"));
+                case "search_projects" -> executeSearchProjects(user, argsNode);
+                case "search_tasks" -> executeSearchTasks(user, argsNode);
+                case "search_users" -> executeSearchUsers(user, argsNode);
                 case "get_user_profile" -> executeGetUserProfile(user, extractStringArg(argsNode, "username"));
                 case "get_notifications" -> executeGetNotifications(user, extractBooleanArg(argsNode, "unreadOnly"));
                 default -> "{\"error\":\"Unknown tool\"}";
@@ -628,15 +723,232 @@ public class ChatServiceImpl implements ChatService {
         return field.isMissingNode() || field.isNull() ? "" : field.asText("").trim();
     }
 
+    private Long extractLongArg(JsonNode argsNode, String fieldName) {
+        JsonNode field = argsNode.path(fieldName);
+        if (field.isMissingNode() || field.isNull()) {
+            return null;
+        }
+        if (field.isNumber()) {
+            return field.asLong();
+        }
+        String text = field.asText("").trim();
+        if (text.isEmpty()) {
+            return null;
+        }
+        try {
+            return Long.parseLong(text);
+        } catch (NumberFormatException ex) {
+            return null;
+        }
+    }
+
     private boolean extractBooleanArg(JsonNode argsNode, String fieldName) {
         JsonNode field = argsNode.path(fieldName);
         return !field.isMissingNode() && !field.isNull() && field.asBoolean(false);
     }
 
-    private String executeSearchUsers(User currentUser, String query) throws Exception {
-        String keyword = (query != null && !query.isBlank()) ? query.trim() : null;
+    private String executeSearchProjects(User currentUser, JsonNode argsNode) throws Exception {
+        String query = extractStringArg(argsNode, "query");
+        String statusArg = extractStringArg(argsNode, "status");
+        String sortBy = extractStringArg(argsNode, "sortBy");
+
+        List<ProjectResponse> projects = projectService.searchForUser(currentUser.getId(), query);
+
+        boolean askedCancelled = false;
+        Set<ProjectStatus> statusFilter = EnumSet.noneOf(ProjectStatus.class);
+        if (!statusArg.isEmpty()) {
+            for (String token : statusArg.split("[,|\\s]+")) {
+                String upper = token.trim().toUpperCase(Locale.ROOT);
+                if (upper.isEmpty()) {
+                    continue;
+                }
+                if ("CANCELLED".equals(upper) || "CANCELED".equals(upper)) {
+                    askedCancelled = true;
+                    statusFilter.add(ProjectStatus.ON_HOLD);
+                    statusFilter.add(ProjectStatus.ARCHIVED);
+                } else {
+                    try {
+                        statusFilter.add(ProjectStatus.valueOf(upper));
+                    } catch (IllegalArgumentException ignored) {
+                        // Ignore unrecognized status token
+                    }
+                }
+            }
+        }
+
+        List<ProjectResponse> filtered = new ArrayList<>();
+        if (projects != null) {
+            for (ProjectResponse p : projects) {
+                if (!statusFilter.isEmpty() && (p.status() == null || !statusFilter.contains(p.status()))) {
+                    continue;
+                }
+                filtered.add(p);
+            }
+        }
+
+        if ("deadline_asc".equalsIgnoreCase(sortBy)) {
+            filtered.sort(Comparator.comparing(
+                    ProjectResponse::dueDate,
+                    Comparator.nullsLast(Comparator.naturalOrder())));
+        }
+
+        String compactJson = serializeCompactProjects(filtered);
+        if (askedCancelled) {
+            Map<String, Object> wrapper = new LinkedHashMap<>();
+            wrapper.put("note", "Projects use ON_HOLD or ARCHIVED rather than CANCELLED.");
+            wrapper.put("projects", objectMapper.readTree(compactJson));
+            return objectMapper.writeValueAsString(wrapper);
+        }
+        return compactJson;
+    }
+
+    private String executeSearchTasks(User currentUser, JsonNode argsNode) throws Exception {
+        String query = extractStringArg(argsNode, "query");
+        String statusArg = extractStringArg(argsNode, "status");
+        String priorityArg = extractStringArg(argsNode, "priority");
+        String assigneeArg = extractStringArg(argsNode, "assignee");
+        Long projectId = extractLongArg(argsNode, "projectId");
+        String sortBy = extractStringArg(argsNode, "sortBy");
+
+        String effectiveAssignee = ("me".equalsIgnoreCase(assigneeArg) || "self".equalsIgnoreCase(assigneeArg))
+                ? (currentUser.getUsername() != null ? currentUser.getUsername() : "")
+                : assigneeArg;
+
+        Set<TaskStatus> statusFilter = parseTaskStatusFilter(statusArg);
+        Set<TaskPriority> priorityFilter = parseTaskPriorityFilter(priorityArg);
+
+        List<TaskResponse> tasks = taskService.searchForUser(currentUser.getId(), query);
+        List<TaskResponse> filtered = new ArrayList<>();
+        if (tasks != null) {
+            for (TaskResponse t : tasks) {
+                if (projectId != null && !projectId.equals(t.projectId())) {
+                    continue;
+                }
+                if (!statusFilter.isEmpty() && (t.status() == null || !statusFilter.contains(t.status()))) {
+                    continue;
+                }
+                if (!priorityFilter.isEmpty() && (t.priority() == null || !priorityFilter.contains(t.priority()))) {
+                    continue;
+                }
+                if (!effectiveAssignee.isEmpty() && (t.assignee() == null
+                        || !t.assignee().toLowerCase(Locale.ROOT).contains(effectiveAssignee.toLowerCase(Locale.ROOT)))) {
+                    continue;
+                }
+                filtered.add(t);
+            }
+        }
+
+        if ("priority_desc".equalsIgnoreCase(sortBy)) {
+            filtered.sort(taskUrgencyComparator(!statusFilter.isEmpty()));
+        } else if ("deadline_asc".equalsIgnoreCase(sortBy)) {
+            filtered.sort(ChatServiceImpl::compareTaskByDeadline);
+        }
+
+        return serializeCompactTasks(filtered);
+    }
+
+    private Comparator<TaskResponse> taskUrgencyComparator(boolean explicitStatus) {
+        return (a, b) -> {
+            if (!explicitStatus) {
+                int activeCmp = Integer.compare(activeTaskRank(a.status()), activeTaskRank(b.status()));
+                if (activeCmp != 0) {
+                    return activeCmp;
+                }
+            }
+            int priorityCmp = Integer.compare(priorityRank(b.priority()), priorityRank(a.priority()));
+            if (priorityCmp != 0) {
+                return priorityCmp;
+            }
+            int dateCmp = compareTaskByDeadline(a, b);
+            if (dateCmp != 0) {
+                return dateCmp;
+            }
+            if (a.id() != null && b.id() != null) {
+                return b.id().compareTo(a.id());
+            }
+            return a.id() != null ? -1 : (b.id() != null ? 1 : 0);
+        };
+    }
+
+    private static int compareTaskByDeadline(TaskResponse a, TaskResponse b) {
+        if (a.dueDate() != null && b.dueDate() != null) {
+            return a.dueDate().compareTo(b.dueDate());
+        }
+        if (a.dueDate() != null) {
+            return -1;
+        }
+        return b.dueDate() != null ? 1 : 0;
+    }
+
+    private Set<TaskStatus> parseTaskStatusFilter(String statusArg) {
+        Set<TaskStatus> set = EnumSet.noneOf(TaskStatus.class);
+        if (statusArg == null || statusArg.isEmpty()) {
+            return set;
+        }
+        for (String token : statusArg.split("[,|\\s]+")) {
+            String upper = token.trim().toUpperCase(Locale.ROOT);
+            if (upper.isEmpty()) {
+                continue;
+            }
+            if ("CANCELED".equals(upper)) {
+                upper = "CANCELLED";
+            }
+            try {
+                set.add(TaskStatus.valueOf(upper));
+            } catch (IllegalArgumentException ignored) {
+                // Ignore unrecognized token
+            }
+        }
+        return set;
+    }
+
+    private Set<TaskPriority> parseTaskPriorityFilter(String priorityArg) {
+        Set<TaskPriority> set = EnumSet.noneOf(TaskPriority.class);
+        if (priorityArg == null || priorityArg.isEmpty()) {
+            return set;
+        }
+        for (String token : priorityArg.split("[,|\\s]+")) {
+            String upper = token.trim().toUpperCase(Locale.ROOT);
+            if (upper.isEmpty()) {
+                continue;
+            }
+            try {
+                set.add(TaskPriority.valueOf(upper));
+            } catch (IllegalArgumentException ignored) {
+                // Ignore unrecognized token
+            }
+        }
+        return set;
+    }
+
+    private int activeTaskRank(TaskStatus status) {
+        if (status == TaskStatus.DONE || status == TaskStatus.CANCELLED) {
+            return 1;
+        }
+        return 0;
+    }
+
+    private int priorityRank(TaskPriority priority) {
+        if (priority == null) {
+            return 0;
+        }
+        return switch (priority) {
+            case URGENT -> 4;
+            case HIGH -> 3;
+            case MEDIUM -> 2;
+            case LOW -> 1;
+        };
+    }
+
+    private String executeSearchUsers(User currentUser, JsonNode argsNode) throws Exception {
+        String query = extractStringArg(argsNode, "query");
+        String keyword = !query.isBlank() ? query.trim() : null;
+        Set<UserRole> roleFilter = parseUserRoleFilter(argsNode);
+        Set<UserStatus> statusFilter = parseUserStatusFilter(extractStringArg(argsNode, "status"));
+
         boolean isAdmin = isAdminUser(currentUser);
-        List<UserResponse> users = userService.search(null, null, keyword);
+        UserRole singleSqlRole = (roleFilter.size() == 1) ? roleFilter.iterator().next() : null;
+        List<UserResponse> users = userService.search(null, singleSqlRole, keyword);
 
         List<Map<String, Object>> compact = new ArrayList<>();
         if (users != null) {
@@ -647,6 +959,12 @@ public class ChatServiceImpl implements ChatService {
                 if (!isAdmin && u.status() == UserStatus.BLOCKED) {
                     continue;
                 }
+                if (!roleFilter.isEmpty() && (u.role() == null || !roleFilter.contains(u.role()))) {
+                    continue;
+                }
+                if (!statusFilter.isEmpty() && (u.status() == null || !statusFilter.contains(u.status()))) {
+                    continue;
+                }
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("id", u.id());
                 item.put("username", u.username());
@@ -654,12 +972,59 @@ public class ChatServiceImpl implements ChatService {
                 item.put("role", u.role() != null ? u.role().name() : null);
                 item.put("status", u.status() != null ? u.status().name() : null);
                 compact.add(item);
-                if (compact.size() >= MAX_TOOL_RESULTS) {
+                if (compact.size() >= MAX_USER_TOOL_RESULTS) {
                     break;
                 }
             }
         }
         return objectMapper.writeValueAsString(compact);
+    }
+
+    private Set<UserRole> parseUserRoleFilter(JsonNode argsNode) {
+        Set<UserRole> roles = EnumSet.noneOf(UserRole.class);
+        JsonNode roleNode = argsNode.has("role") ? argsNode.get("role") : argsNode.get("roles");
+        if (roleNode == null || roleNode.isNull()) {
+            return roles;
+        }
+        if (roleNode.isArray()) {
+            for (JsonNode entry : roleNode) {
+                addUserRoleToken(roles, entry.asText(""));
+            }
+        } else {
+            for (String token : roleNode.asText("").split("[,|\\s]+")) {
+                addUserRoleToken(roles, token);
+            }
+        }
+        return roles;
+    }
+
+    private void addUserRoleToken(Set<UserRole> roles, String token) {
+        if (token == null || token.isBlank()) {
+            return;
+        }
+        try {
+            roles.add(UserRole.valueOf(token.trim().toUpperCase(Locale.ROOT)));
+        } catch (IllegalArgumentException ignored) {
+            // Ignore unrecognized role token
+        }
+    }
+
+    private Set<UserStatus> parseUserStatusFilter(String statusArg) {
+        Set<UserStatus> statuses = EnumSet.noneOf(UserStatus.class);
+        if (statusArg == null || statusArg.isEmpty()) {
+            return statuses;
+        }
+        for (String token : statusArg.split("[,|\\s]+")) {
+            if (token.isBlank()) {
+                continue;
+            }
+            try {
+                statuses.add(UserStatus.valueOf(token.trim().toUpperCase(Locale.ROOT)));
+            } catch (IllegalArgumentException ignored) {
+                // Ignore unrecognized status token
+            }
+        }
+        return statuses;
     }
 
     private String executeGetUserProfile(User currentUser, String requestedUsername) throws Exception {
@@ -788,6 +1153,7 @@ public class ChatServiceImpl implements ChatService {
                 item.put("id", p.id());
                 item.put("name", p.name());
                 item.put("status", p.status() != null ? p.status().name() : null);
+                item.put("owner", p.owner());
                 item.put("deadline", p.dueDate() != null ? p.dueDate().toString() : null);
                 compact.add(item);
             }
@@ -807,6 +1173,8 @@ public class ChatServiceImpl implements ChatService {
                 item.put("title", t.title());
                 item.put("status", t.status() != null ? t.status().name() : null);
                 item.put("priority", t.priority() != null ? t.priority().name() : null);
+                item.put("assignee", t.assignee());
+                item.put("assigner", t.assigner());
                 item.put("deadline", t.dueDate() != null ? t.dueDate().toString() : null);
                 compact.add(item);
             }
