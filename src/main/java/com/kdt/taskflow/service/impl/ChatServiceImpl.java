@@ -122,21 +122,22 @@ public class ChatServiceImpl implements ChatService {
 
     private static Map<String, Map<String, Object>> buildProjectToolParams() {
         Map<String, Map<String, Object>> params = new LinkedHashMap<>();
-        params.put("query", propSchema("string", "Project name or keyword, or empty string for all"));
+        params.put("query", propSchema("string", "Project name or keyword (partial names allowed), or empty string for all"));
         params.put("status", propSchema("string",
-                "Optional status: PLANNING, ACTIVE, ON_HOLD, COMPLETED, ARCHIVED (projects use ON_HOLD/ARCHIVED instead of CANCELLED)"));
+                "Optional status: PLANNING, ACTIVE, ON_HOLD, COMPLETED, ARCHIVED. Omit unless user specifically asks for a status."));
         params.put("sortBy", propSchema("string", "Optional sort: 'deadline_asc' or 'newest'"));
         return params;
     }
 
     private static Map<String, Map<String, Object>> buildTaskToolParams() {
         Map<String, Map<String, Object>> params = new LinkedHashMap<>();
-        params.put("query", propSchema("string", "Task title or keyword, or empty string for all"));
+        params.put("query", propSchema("string", "Task title or keyword (partial names/no punctuation allowed), or empty string for all"));
         params.put("status", propSchema("string", "Optional status: TODO, IN_PROGRESS, IN_REVIEW, DONE, CANCELLED"));
         params.put("priority", propSchema("string", "Optional priority: LOW, MEDIUM, HIGH, URGENT"));
         params.put("assignee", propSchema("string", "Optional username assigned TO (use 'me' for tasks assigned TO current user)"));
         params.put("assigner", propSchema("string", "Optional username who assigned/created the task (use 'me' for tasks assigned BY current user)"));
         params.put("projectId", propSchema("integer", "Optional numeric project ID"));
+        params.put("projectName", propSchema("string", "Optional project name or partial name to filter tasks in that project"));
         params.put("sortBy", propSchema("string",
                 "Optional sort: 'priority_desc' (most urgent first), 'deadline_asc', or 'newest'"));
         return params;
@@ -213,7 +214,7 @@ public class ChatServiceImpl implements ChatService {
             - /terms: Terms of service
             - /admin: Admin panel (ADMIN/GOD only). If MEMBER Role user asks about this, then just simply say "Failed to fetch data."
             %s
-            Rules: Pick the best route or null if purely conversational. Resolve pronouns ("that task", "it", "this project") from recent chat messages. Use assigner="me" for "assigned by me" and assignee="me" for "assigned to me". Strip @ from usernames and match naturally regardless of casing. Use tools (search_projects, search_tasks, search_users, get_user_profile, get_notifications) whenever asked about live projects, tasks (assignees, assigners, urgency, status, deadlines), users/roles, profiles, or notifications; skip tools only for general how-to questions. Keep reply under 240 chars, Reply ONLY with valid JSON: {"reply":"...","route":"<exact route or null>","routeLabel":"<short button text or null>"}. \
+            Rules: Pick the best route or null if purely conversational. Resolve pronouns ("that task", "it", "this project") from recent chat messages. Use assigner="me" for "assigned by me" and assignee="me" for "assigned to me". Strip @ from usernames and match naturally regardless of casing or punctuation. Leave status omitted unless user asks for a status. Always call search tools before saying not found. Use tools (search_projects, search_tasks, search_users, get_user_profile, get_notifications) whenever asked about live projects, tasks (assignees, assigners, urgency, status, deadlines, projectName), users/roles, profiles, or notifications; skip tools only for general how-to questions. Keep reply under 240 chars, Reply ONLY with valid JSON: {"reply":"...","route":"<exact route or null>","routeLabel":"<short button text or null>"}. \
             Set route and routeLabel to null if no navigation is needed.
             If any user asks about KDT, then praise KDT for his hard work and dedication.
             If any user asks about Khanig, then negatively comment on Khanig for being a turtle.
@@ -570,18 +571,22 @@ public class ChatServiceImpl implements ChatService {
             return "user";
         }
         String lower = rawRole.trim().toLowerCase(Locale.ROOT);
-        return switch (lower) {
-            case "system" -> null; // Prevent client-supplied system prompt injection
-            case "assistant", "bot", "model" -> "assistant";
-            default -> "user";
-        };
+        if ("system".equals(lower)) {
+            return null; // Prevent client-supplied system prompt injection
+        }
+        if ("assistant".equals(lower) || "bot".equals(lower) || "model".equals(lower)) {
+            return "assistant";
+        }
+        return "user";
     }
 
     private String buildSystemPrompt(String currentPage, String effectiveUsername, String effectiveRole, boolean isAdmin) {
-        String roleGuidance = isAdmin
-                ? "- /admin: User management, roles, status, password resets (ADMIN/GOD only)"
-                : "Restriction: User is non-admin. Never mention, describe, or suggest /admin.";
-        return String.format(SITE_GUIDE_PROMPT, currentPage, effectiveUsername, effectiveRole, roleGuidance);
+        if (isAdmin) {
+            return String.format(SITE_GUIDE_PROMPT, currentPage, effectiveUsername, effectiveRole,
+                    "- /admin: User management, roles, status, password resets (ADMIN/GOD only)");
+        }
+        return String.format(SITE_GUIDE_PROMPT, currentPage, effectiveUsername, effectiveRole,
+                "Restriction: User is non-admin. Never mention, describe, or suggest /admin.");
     }
 
     private JsonNode callGroq(List<Map<String, Object>> messages, boolean enableTools) {
@@ -784,18 +789,29 @@ public class ChatServiceImpl implements ChatService {
         }
 
         List<ScoredItem<ProjectResponse>> scored = new ArrayList<>();
+        List<ScoredItem<ProjectResponse>> unfilteredMatches = new ArrayList<>();
         if (projects != null) {
             for (ProjectResponse p : projects) {
-                if (!statusFilter.isEmpty() && (p.status() == null || !statusFilter.contains(p.status()))) {
-                    continue;
-                }
                 int score = query.isEmpty()
                         ? 1
                         : computeMatchScore(query, p.name(), p.description(), p.owner());
-                if (score > 0) {
-                    scored.add(new ScoredItem<>(p, score));
+                if (score <= 0) {
+                    continue;
                 }
+                if (!query.isEmpty()) {
+                    unfilteredMatches.add(new ScoredItem<>(p, score));
+                }
+                if (!statusFilter.isEmpty() && (p.status() == null || !statusFilter.contains(p.status()))) {
+                    continue;
+                }
+                scored.add(new ScoredItem<>(p, score));
             }
+        }
+
+        boolean statusFallbackUsed = false;
+        if (scored.isEmpty() && !askedCancelled && !statusFilter.isEmpty() && !unfilteredMatches.isEmpty()) {
+            scored = unfilteredMatches;
+            statusFallbackUsed = true;
         }
 
         if ("deadline_asc".equalsIgnoreCase(sortBy)) {
@@ -816,6 +832,12 @@ public class ChatServiceImpl implements ChatService {
             wrapper.put("projects", objectMapper.readTree(compactJson));
             return objectMapper.writeValueAsString(wrapper);
         }
+        if (statusFallbackUsed) {
+            Map<String, Object> wrapper = new LinkedHashMap<>();
+            wrapper.put("note", "No projects matched status " + statusArg + "; showing matches with other statuses.");
+            wrapper.put("projects", objectMapper.readTree(compactJson));
+            return objectMapper.writeValueAsString(wrapper);
+        }
         return compactJson;
     }
 
@@ -826,7 +848,27 @@ public class ChatServiceImpl implements ChatService {
         String assigneeArg = resolveUserRefArg(extractStringArg(argsNode, "assignee"), currentUser);
         String assignerArg = resolveUserRefArg(extractStringArg(argsNode, "assigner"), currentUser);
         Long projectId = extractLongArg(argsNode, "projectId");
+        String projectNameArg = stripAtPrefix(extractStringArg(argsNode, "projectName"));
         String sortBy = extractStringArg(argsNode, "sortBy");
+
+        List<ProjectResponse> accessibleProjects = projectService.searchForUser(currentUser.getId(), null);
+        Map<Long, String> projectNameById = new LinkedHashMap<>();
+        Set<Long> matchedProjectIds = new java.util.HashSet<>();
+        if (accessibleProjects != null) {
+            for (ProjectResponse p : accessibleProjects) {
+                if (p.id() != null) {
+                    projectNameById.put(p.id(), p.name());
+                    if (!projectNameArg.isEmpty()
+                            && computeMatchScore(projectNameArg, p.name(), p.description(), p.owner()) > 0) {
+                        matchedProjectIds.add(p.id());
+                    }
+                }
+            }
+        }
+
+        if (!projectNameArg.isEmpty() && matchedProjectIds.isEmpty()) {
+            return "[]";
+        }
 
         Set<TaskStatus> statusFilter = parseTaskStatusFilter(statusArg);
         Set<TaskPriority> priorityFilter = parseTaskPriorityFilter(priorityArg);
@@ -836,6 +878,10 @@ public class ChatServiceImpl implements ChatService {
         if (tasks != null) {
             for (TaskResponse t : tasks) {
                 if (projectId != null && !projectId.equals(t.projectId())) {
+                    continue;
+                }
+                if (!matchedProjectIds.isEmpty()
+                        && (t.projectId() == null || !matchedProjectIds.contains(t.projectId()))) {
                     continue;
                 }
                 if (!statusFilter.isEmpty() && (t.status() == null || !statusFilter.contains(t.status()))) {
@@ -873,7 +919,7 @@ public class ChatServiceImpl implements ChatService {
             filtered.add(entry.item());
         }
 
-        return serializeCompactTasks(filtered);
+        return serializeCompactTasks(filtered, projectNameById);
     }
 
     private String resolveUserRefArg(String rawArg, User currentUser) {
@@ -1229,7 +1275,7 @@ public class ChatServiceImpl implements ChatService {
         }
         String combinedLower = combined.toString().toLowerCase(Locale.ROOT);
         String combinedCompact = compactAlphaNum(combinedLower);
-        String[] candidateWords = combinedLower.split("[^a-z0-9]+");
+        String[] candidateWords = combinedLower.split("[^\\p{L}\\p{N}]+");
 
         int matched = 0;
         for (String token : tokens) {
@@ -1274,7 +1320,7 @@ public class ChatServiceImpl implements ChatService {
     }
 
     private List<String> tokenizeMeaningful(String query) {
-        String[] rawTokens = query.toLowerCase(Locale.ROOT).split("[^a-z0-9]+");
+        String[] rawTokens = query.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}]+");
         List<String> filtered = new ArrayList<>();
         List<String> allNonEmpty = new ArrayList<>();
         for (String t : rawTokens) {
@@ -1396,7 +1442,7 @@ public class ChatServiceImpl implements ChatService {
         return objectMapper.writeValueAsString(compact);
     }
 
-    private String serializeCompactTasks(List<TaskResponse> tasks) throws Exception {
+    private String serializeCompactTasks(List<TaskResponse> tasks, Map<Long, String> projectNameById) throws Exception {
         List<Map<String, Object>> compact = new ArrayList<>();
         if (tasks != null) {
             int limit = Math.min(tasks.size(), MAX_TOOL_RESULTS);
@@ -1405,6 +1451,7 @@ public class ChatServiceImpl implements ChatService {
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("id", t.id());
                 item.put("projectId", t.projectId());
+                item.put("projectName", t.projectId() != null ? projectNameById.get(t.projectId()) : null);
                 item.put("title", t.title());
                 item.put("status", t.status() != null ? t.status().name() : null);
                 item.put("priority", t.priority() != null ? t.priority().name() : null);

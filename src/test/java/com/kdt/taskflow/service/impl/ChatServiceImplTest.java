@@ -532,7 +532,7 @@ class ChatServiceImplTest {
     void chatSearchTasksIncludesAssigneeAndSortsMostUrgentActiveFirst() throws Exception {
         User alice = makeUser(42L, "alice", UserRole.MEMBER);
         when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
-        when(taskService.searchForUser(42L, "")).thenReturn(List.of(
+        when(taskService.searchForUser(42L, null)).thenReturn(List.of(
                 new TaskResponse(1L, 1L, "Old Done Urgent", "desc", TaskStatus.DONE, TaskPriority.URGENT,
                         "bob", "kdt", LocalDate.of(2026, 12, 1), OffsetDateTime.now(), OffsetDateTime.now()),
                 new TaskResponse(2L, 1L, "Low Task", "desc", TaskStatus.TODO, TaskPriority.LOW,
@@ -573,7 +573,7 @@ class ChatServiceImplTest {
     void chatSearchProjectsMapsCancelledToOnHoldAndArchivedWithNote() throws Exception {
         User alice = makeUser(42L, "alice", UserRole.MEMBER);
         when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
-        when(projectService.searchForUser(42L, "")).thenReturn(List.of(
+        when(projectService.searchForUser(42L, null)).thenReturn(List.of(
                 new ProjectResponse(1L, "Live Project", "d", ProjectStatus.ACTIVE, "kdt",
                         null, null, OffsetDateTime.now(), OffsetDateTime.now()),
                 new ProjectResponse(2L, "Paused Project", "d", ProjectStatus.ON_HOLD, "kdt",
@@ -787,6 +787,122 @@ class ChatServiceImplTest {
         var projArray = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
         assertEquals(1, projArray.size());
         assertEquals("Mobile App", projArray.get(0).get("name").asText());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatMatchesTaskMissingPunctuationAndReturnsProjectName() throws Exception {
+        User kdt = makeUser(1L, "KDT", UserRole.GOD);
+        when(userMapper.findByUsername("KDT")).thenReturn(Optional.of(kdt));
+        when(projectService.searchForUser(1L, null)).thenReturn(List.of(
+                new ProjectResponse(7L, "CDR: Disassembly", "d", ProjectStatus.PLANNING, "KDT",
+                        null, null, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+        when(taskService.searchForUser(1L, null)).thenReturn(List.of(
+                new TaskResponse(55L, 7L, "Process 4: Final Synthesis", "d", TaskStatus.TODO, TaskPriority.URGENT,
+                        "KDT", "Khanig", null, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> secondCallBody = new AtomicReference<>();
+        String firstToolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_p4","type":"function","function":{"name":"search_tasks","arguments":"{\\"query\\":\\"process 4 final synthesis\\"}"}}]}}]}
+                """;
+        String secondFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Process 4: Final Synthesis is in CDR: Disassembly.\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "what project is the task process 4 final synthesis located")), "/home", "GOD"),
+                "KDT");
+
+        assertEquals("/tasks", res.route());
+        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
+        var tasksArray = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
+        assertEquals(1, tasksArray.size());
+        assertEquals("Process 4: Final Synthesis", tasksArray.get(0).get("title").asText());
+        assertEquals("CDR: Disassembly", tasksArray.get(0).get("projectName").asText());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatFiltersTasksByPartialProjectNameIgnoringPunctuation() throws Exception {
+        User kdt = makeUser(1L, "KDT", UserRole.GOD);
+        when(userMapper.findByUsername("KDT")).thenReturn(Optional.of(kdt));
+        when(projectService.searchForUser(1L, null)).thenReturn(List.of(
+                new ProjectResponse(7L, "CDR: Disassembly", "d", ProjectStatus.PLANNING, "KDT",
+                        null, null, OffsetDateTime.now(), OffsetDateTime.now()),
+                new ProjectResponse(8L, "Other Project", "d", ProjectStatus.ACTIVE, "KDT",
+                        null, null, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+        when(taskService.searchForUser(1L, null)).thenReturn(List.of(
+                new TaskResponse(55L, 7L, "Process 4: Final Synthesis", "d", TaskStatus.IN_PROGRESS, TaskPriority.URGENT,
+                        "KDT", "Khanig", null, OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(56L, 8L, "Unrelated Urgent", "d", TaskStatus.TODO, TaskPriority.URGENT,
+                        "KDT", "KDT", null, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> secondCallBody = new AtomicReference<>();
+        String firstToolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_cdr","type":"function","function":{"name":"search_tasks","arguments":"{\\"projectName\\":\\"CDR disassembly\\",\\"sortBy\\":\\"priority_desc\\"}"}}]}}]}
+                """;
+        String secondFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Process 4: Final Synthesis is URGENT in CDR: Disassembly.\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "urgent tasks in CDR disassembly project")), "/home", "GOD"),
+                "KDT");
+
+        assertEquals("/tasks", res.route());
+        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
+        var tasksArray = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
+        assertEquals(1, tasksArray.size());
+        assertEquals("Process 4: Final Synthesis", tasksArray.get(0).get("title").asText());
+        assertEquals("CDR: Disassembly", tasksArray.get(0).get("projectName").asText());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatSearchProjectsFallsBackAcrossStatusesWhenQueryMatchesOtherStatus() throws Exception {
+        User kdt = makeUser(1L, "KDT", UserRole.GOD);
+        when(userMapper.findByUsername("KDT")).thenReturn(Optional.of(kdt));
+        when(projectService.searchForUser(1L, null)).thenReturn(List.of(
+                new ProjectResponse(7L, "CDR: Disassembly", "d", ProjectStatus.PLANNING, "KDT",
+                        null, null, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> secondCallBody = new AtomicReference<>();
+        String firstToolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_sf","type":"function","function":{"name":"search_projects","arguments":"{\\"query\\":\\"CDR disassembly\\",\\"status\\":\\"ACTIVE\\"}"}}]}}]}
+                """;
+        String secondFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"CDR: Disassembly is PLANNING.\\",\\"route\\":\\"/projects\\",\\"routeLabel\\":\\"Go to Projects\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+
+        chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "CDR disassembly")), "/home", "GOD"),
+                "KDT");
+
+        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
+        var toolObj = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
+        assertTrue(toolObj.get("note").asText().contains("other statuses"));
+        assertEquals(1, toolObj.get("projects").size());
+        assertEquals("CDR: Disassembly", toolObj.get("projects").get(0).get("name").asText());
         mockServer.verify();
     }
 

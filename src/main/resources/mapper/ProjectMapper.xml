@@ -47,8 +47,21 @@
                 AND status = #{status}
             </if>
             <if test="keyword != null and keyword != ''">
-                AND (name ILIKE '%' || #{keyword} || '%'
-                OR description ILIKE '%' || #{keyword} || '%')
+                AND (
+                    name ILIKE '%' || #{keyword} || '%'
+                    OR description ILIKE '%' || #{keyword} || '%'
+                    OR (
+                        NULLIF(regexp_replace(LOWER(#{keyword}), '[^a-z0-9]+', '', 'g'), '') IS NOT NULL
+                        AND (
+                            regexp_replace(LOWER(name), '[^a-z0-9]+', '', 'g')
+                                LIKE '%' || regexp_replace(LOWER(#{keyword}), '[^a-z0-9]+', '', 'g') || '%'
+                            OR regexp_replace(LOWER(COALESCE(description, '')), '[^a-z0-9]+', '', 'g')
+                                LIKE '%' || regexp_replace(LOWER(#{keyword}), '[^a-z0-9]+', '', 'g') || '%'
+                            OR regexp_replace(LOWER(name), '[^a-z0-9]+', ' ', 'g')
+                                LIKE '%' || TRIM(BOTH '%' FROM regexp_replace(LOWER(#{keyword}), '[^a-z0-9]+', '%', 'g')) || '%'
+                        )
+                    )
+                )
             </if>
         </where>
         ORDER BY created_at DESC
