@@ -18,6 +18,8 @@ public interface TaskService {
     List<TaskResponse> search(TaskStatus status, TaskPriority priority, Long projectId, String assignee,
             String assigner, String keyword);
 
+    List<TaskResponse> searchForUser(Long userId, String query);
+
     TaskResponse update(Long id, TaskRequest request);
 
     void delete(Long id);

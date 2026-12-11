@@ -1,15 +1,29 @@
 package com.kdt.taskflow.service.impl;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.kdt.taskflow.domain.ProjectStatus;
+import com.kdt.taskflow.domain.TaskPriority;
+import com.kdt.taskflow.domain.TaskStatus;
 import com.kdt.taskflow.domain.User;
 import com.kdt.taskflow.domain.UserRole;
+import com.kdt.taskflow.domain.UserStatus;
 import com.kdt.taskflow.dto.ChatConfigResponse;
 import com.kdt.taskflow.dto.ChatFeedbackRequest;
 import com.kdt.taskflow.dto.ChatMessageDto;
 import com.kdt.taskflow.dto.ChatRequest;
 import com.kdt.taskflow.dto.ChatResponse;
+import com.kdt.taskflow.dto.NotificationResponse;
+import com.kdt.taskflow.dto.ProjectResponse;
+import com.kdt.taskflow.dto.TaskResponse;
+import com.kdt.taskflow.dto.UserReputationResponse;
+import com.kdt.taskflow.dto.UserResponse;
 import com.kdt.taskflow.exception.RateLimitExceededException;
 import com.kdt.taskflow.mapper.UserMapper;
+import com.kdt.taskflow.service.NotificationService;
+import com.kdt.taskflow.service.ProjectService;
+import com.kdt.taskflow.service.TaskService;
+import com.kdt.taskflow.service.UserService;
+import com.kdt.taskflow.service.UserVoteService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpMethod;
@@ -19,6 +33,8 @@ import org.springframework.web.client.RestClient;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
@@ -40,6 +56,11 @@ class ChatServiceImplTest {
     private static final String GROQ_KEY = "gsk_test_key";
 
     private UserMapper userMapper;
+    private UserService userService;
+    private UserVoteService userVoteService;
+    private ProjectService projectService;
+    private TaskService taskService;
+    private NotificationService notificationService;
     private ObjectMapper objectMapper;
     private MutableClock clock;
     private MockRestServiceServer mockServer;
@@ -48,6 +69,11 @@ class ChatServiceImplTest {
     @BeforeEach
     void setUp() {
         userMapper = mock(UserMapper.class);
+        userService = mock(UserService.class);
+        userVoteService = mock(UserVoteService.class);
+        projectService = mock(ProjectService.class);
+        taskService = mock(TaskService.class);
+        notificationService = mock(NotificationService.class);
         objectMapper = new ObjectMapper();
         clock = new MutableClock(Instant.parse("2026-12-10T10:00:00Z"));
 
@@ -55,6 +81,11 @@ class ChatServiceImplTest {
         mockServer = MockRestServiceServer.bindTo(builder).build();
         chatService = new ChatServiceImpl(
                 userMapper,
+                userService,
+                userVoteService,
+                projectService,
+                taskService,
+                notificationService,
                 objectMapper,
                 builder.build(),
                 clock,
@@ -122,6 +153,175 @@ class ChatServiceImplTest {
         assertEquals("msg 4", sentMessages.get(2).get("content").asText());
         assertEquals("msg 5", sentMessages.get(3).get("content").asText());
         assertEquals(350, sentMessages.get(4).get("content").asText().length());
+        assertTrue(payloadNode.has("tools"));
+        assertEquals("auto", payloadNode.get("tool_choice").asText());
+        assertFalse(payloadNode.has("response_format"));
+        mockServer.verify();
+    }
+
+    @Test
+    void chatExecutesSearchProjectsToolCallWithCompactResultsAndSecondJsonCall() throws Exception {
+        User member = makeUser(42L, "alice", UserRole.MEMBER);
+        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(member));
+
+        List<ProjectResponse> projects = List.of(
+                new ProjectResponse(1L, "Mobile App 1", "Huge description 1", ProjectStatus.ACTIVE, "owner1",
+                        LocalDate.of(2026, 1, 1), LocalDate.of(2026, 12, 20), OffsetDateTime.now(), OffsetDateTime.now()),
+                new ProjectResponse(2L, "Mobile App 2", "Huge description 2", ProjectStatus.PLANNING, "owner2",
+                        null, null, OffsetDateTime.now(), OffsetDateTime.now()),
+                new ProjectResponse(3L, "Mobile App 3", "Huge description 3", ProjectStatus.ON_HOLD, "owner3",
+                        null, null, OffsetDateTime.now(), OffsetDateTime.now()),
+                new ProjectResponse(4L, "Mobile App 4", "Huge description 4", ProjectStatus.COMPLETED, "owner4",
+                        null, null, OffsetDateTime.now(), OffsetDateTime.now()),
+                new ProjectResponse(5L, "Mobile App 5", "Huge description 5", ProjectStatus.ACTIVE, "owner5",
+                        null, null, OffsetDateTime.now(), OffsetDateTime.now()),
+                new ProjectResponse(6L, "Mobile App 6 (should be truncated)", "Huge description 6", ProjectStatus.ARCHIVED, "owner6",
+                        null, null, OffsetDateTime.now(), OffsetDateTime.now())
+        );
+        when(projectService.searchForUser(42L, "Mobile App")).thenReturn(projects);
+
+        AtomicReference<String> firstCallBody = new AtomicReference<>();
+        AtomicReference<String> secondCallBody = new AtomicReference<>();
+
+        String firstToolCallResponse = """
+                {
+                  "choices": [
+                    {
+                      "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [
+                          {
+                            "id": "call_proj_1",
+                            "type": "function",
+                            "function": {
+                              "name": "search_projects",
+                              "arguments": "{\\"query\\":\\"Mobile App\\"}"
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+                """;
+
+        String secondFinalResponse = """
+                {
+                  "choices": [
+                    {
+                      "message": {
+                        "role": "assistant",
+                        "content": "{\\"reply\\":\\"Mobile App 1 is ACTIVE with deadline 2026-12-20.\\",\\"route\\":\\"/projects\\",\\"routeLabel\\":\\"Go to Projects\\"}"
+                      }
+                    }
+                  ]
+                }
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(req -> firstCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(firstToolCallResponse, MediaType.APPLICATION_JSON));
+
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(secondFinalResponse, MediaType.APPLICATION_JSON));
+
+        ChatRequest req = new ChatRequest(
+                List.of(new ChatMessageDto("user", "What is the status of the Mobile App project?")),
+                "/home",
+                "MEMBER");
+        ChatResponse res = chatService.chat(req, "alice");
+
+        assertEquals("Mobile App 1 is ACTIVE with deadline 2026-12-20.", res.reply());
+        assertEquals("/projects", res.route());
+        assertEquals("Go to Projects", res.routeLabel());
+
+        // Verify Call 1 has tools and NO response_format
+        var firstNode = objectMapper.readTree(firstCallBody.get());
+        assertTrue(firstNode.has("tools"));
+        assertEquals("auto", firstNode.get("tool_choice").asText());
+        assertFalse(firstNode.has("response_format"));
+
+        // Verify Call 2 has response_format: json_object, NO tools, and compact tool result (<=5 items, no descriptions)
+        var secondNode = objectMapper.readTree(secondCallBody.get());
+        assertFalse(secondNode.has("tools"));
+        assertEquals("json_object", secondNode.get("response_format").get("type").asText());
+
+        var secondMsgs = secondNode.get("messages");
+        var toolMsg = secondMsgs.get(secondMsgs.size() - 1);
+        assertEquals("tool", toolMsg.get("role").asText());
+        assertEquals("call_proj_1", toolMsg.get("tool_call_id").asText());
+
+        var toolResultArray = objectMapper.readTree(toolMsg.get("content").asText());
+        assertEquals(5, toolResultArray.size());
+        assertEquals(1, toolResultArray.get(0).get("id").asInt());
+        assertEquals("Mobile App 1", toolResultArray.get(0).get("name").asText());
+        assertEquals("ACTIVE", toolResultArray.get(0).get("status").asText());
+        assertEquals("2026-12-20", toolResultArray.get(0).get("deadline").asText());
+        assertFalse(toolResultArray.get(0).has("description"));
+        assertFalse(toolResultArray.get(0).has("owner"));
+
+        mockServer.verify();
+    }
+
+    @Test
+    void chatExecutesSearchTasksToolCall() throws Exception {
+        User member = makeUser(42L, "alice", UserRole.MEMBER);
+        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(member));
+        when(taskService.searchForUser(42L, "login")).thenReturn(List.of(
+                new TaskResponse(99L, 1L, "Fix login bug", "Long task description",
+                        TaskStatus.IN_PROGRESS, TaskPriority.HIGH, "alice", "kdt",
+                        LocalDate.of(2026, 12, 15), OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        String firstToolCallResponse = """
+                {
+                  "choices": [
+                    {
+                      "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [
+                          {
+                            "id": "call_task_1",
+                            "type": "function",
+                            "function": {
+                              "name": "search_tasks",
+                              "arguments": "{\\"query\\":\\"login\\"}"
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+                """;
+        String secondFinalResponse = """
+                {
+                  "choices": [
+                    {
+                      "message": {
+                        "role": "assistant",
+                        "content": "{\\"reply\\":\\"Fix login bug is IN_PROGRESS due 2026-12-15.\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"
+                      }
+                    }
+                  ]
+                }
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCallResponse, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(secondFinalResponse, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "What is the status of the login task?")), "/home", "MEMBER"),
+                "alice");
+
+        assertEquals("Fix login bug is IN_PROGRESS due 2026-12-15.", res.reply());
+        assertEquals("/tasks", res.route());
+        assertEquals("Go to Tasks", res.routeLabel());
         mockServer.verify();
     }
 
@@ -204,6 +404,130 @@ class ChatServiceImplTest {
         assertDoesNotThrow(() -> chatService.recordFeedback(
                 new ChatFeedbackRequest("How to post?", "Click button", false, "/communication"),
                 "member1"));
+    }
+
+    @Test
+    void chatExecutesSearchUsersToolCallFilteringBlockedAndOmittingEmails() throws Exception {
+        User member = makeUser(42L, "alice", UserRole.MEMBER);
+        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(member));
+
+        when(userService.search(null, null, "dev")).thenReturn(List.of(
+                new UserResponse(1L, "dev1", "dev1@example.com", "Dev One", List.of("bio"), List.of("1"),
+                        UserRole.MEMBER, UserStatus.ACTIVE, "https://res.cloudinary.com/x/a.png", null, null, null,
+                        false, OffsetDateTime.now(), OffsetDateTime.now()),
+                new UserResponse(2L, "blockedDev", "b@example.com", "Blocked Dev", List.of(), List.of(),
+                        UserRole.MEMBER, UserStatus.BLOCKED, null, null, null, null,
+                        false, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> secondCallBody = new AtomicReference<>();
+        String firstToolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_u1","type":"function","function":{"name":"search_users","arguments":"{\\"query\\":\\"dev\\"}"}}]}}]}
+                """;
+        String secondFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Found dev1.\\",\\"route\\":\\"/users\\",\\"routeLabel\\":\\"Go to Users\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "Find dev users")), "/home", "MEMBER"),
+                "alice");
+
+        assertEquals("Found dev1.", res.reply());
+        assertEquals("/users", res.route());
+
+        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
+        var toolArray = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
+        assertEquals(1, toolArray.size());
+        assertEquals("dev1", toolArray.get(0).get("username").asText());
+        assertFalse(toolArray.get(0).has("email"));
+        mockServer.verify();
+    }
+
+    @Test
+    void chatExecutesGetUserProfileRespectingEmailPrivacy() throws Exception {
+        User alice = makeUser(42L, "alice", UserRole.MEMBER);
+        User bob = makeUser(99L, "bob", UserRole.MANAGER);
+        bob.setFullName("Bob Builder");
+        bob.setEmail("bob.private@example.com");
+        bob.setStatus(UserStatus.ACTIVE);
+        bob.setAbout(List.of("Backend engineer", "x".repeat(200)));
+        bob.setProjects(List.of("TaskFlow Capstone"));
+        bob.setAvatarUrl("https://res.cloudinary.com/bs5wxybt/avatar.png");
+
+        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
+        when(userMapper.findByUsername("bob")).thenReturn(Optional.of(bob));
+        when(userVoteService.getReputation(99L, "alice"))
+                .thenReturn(new UserReputationResponse(99L, "bob", 10L, 1L, 9L, null));
+
+        AtomicReference<String> secondCallBody = new AtomicReference<>();
+        String firstToolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_p1","type":"function","function":{"name":"get_user_profile","arguments":"{\\"username\\":\\"bob\\"}"}}]}}]}
+                """;
+        String secondFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Bob is a MANAGER with reputation 9.\\",\\"route\\":\\"/profile\\",\\"routeLabel\\":\\"Go to Profile\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "Tell me about bob's profile")), "/users", "MEMBER"),
+                "alice");
+
+        assertEquals("/profile", res.route());
+        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
+        var profileNode = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
+        assertEquals("bob", profileNode.get("username").asText());
+        assertFalse(profileNode.has("email")); // non-admin cannot see bob's email
+        assertEquals(9L, profileNode.get("reputationScore").asLong());
+        assertTrue(profileNode.get("hasAvatar").asBoolean());
+        assertEquals(120, profileNode.get("about").get(1).asText().length());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatExecutesGetNotificationsForAuthenticatedUser() throws Exception {
+        User alice = makeUser(42L, "alice", UserRole.MEMBER);
+        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
+        when(notificationService.countUnread(42L)).thenReturn(3L);
+        when(notificationService.getByUserId(42L, 5, Boolean.TRUE)).thenReturn(List.of(
+                new NotificationResponse(15L, 42L, 1L, "POST_REPLY", "KDT replied to your post",
+                        "/communication?projectId=1", false, false, null, OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> secondCallBody = new AtomicReference<>();
+        String firstToolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_n1","type":"function","function":{"name":"get_notifications","arguments":"{\\"unreadOnly\\":true}"}}]}}]}
+                """;
+        String secondFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"You have 3 unread notifications.\\",\\"route\\":\\"/notifications\\",\\"routeLabel\\":\\"Go to Notifications\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "Do I have unread notifications?")), "/home", "MEMBER"),
+                "alice");
+
+        assertEquals("You have 3 unread notifications.", res.reply());
+        assertEquals("/notifications", res.route());
+
+        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
+        var notifNode = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
+        assertEquals(3L, notifNode.get("unreadCount").asLong());
+        assertEquals(1, notifNode.get("notifications").size());
+        assertEquals("POST_REPLY", notifNode.get("notifications").get(0).get("type").asText());
+        mockServer.verify();
     }
 
     private User makeUser(Long id, String username, UserRole role) {

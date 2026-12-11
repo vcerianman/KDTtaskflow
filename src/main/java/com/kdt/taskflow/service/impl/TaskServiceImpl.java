@@ -5,6 +5,10 @@ import org.springframework.transaction.annotation.Transactional;
 import com.kdt.taskflow.domain.Task;
 import com.kdt.taskflow.domain.TaskPriority;
 import com.kdt.taskflow.domain.TaskStatus;
+import com.kdt.taskflow.domain.User;
+import com.kdt.taskflow.domain.UserRole;
+import com.kdt.taskflow.domain.UserStatus;
+import com.kdt.taskflow.dto.ProjectResponse;
 import com.kdt.taskflow.dto.TaskPageResponse;
 import com.kdt.taskflow.dto.TaskRequest;
 import com.kdt.taskflow.dto.TaskResponse;
@@ -12,9 +16,12 @@ import com.kdt.taskflow.exception.ResourceNotFoundException;
 import com.kdt.taskflow.mapper.ProjectMapper;
 import com.kdt.taskflow.mapper.TaskMapper;
 import com.kdt.taskflow.mapper.UserMapper;
+import com.kdt.taskflow.service.ProjectService;
 import com.kdt.taskflow.service.TaskService;
 
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 @Service
 public class TaskServiceImpl implements TaskService {
@@ -22,11 +29,16 @@ public class TaskServiceImpl implements TaskService {
     private final TaskMapper taskMapper;
     private final ProjectMapper projectMapper;
     private final UserMapper userMapper;
+    private final ProjectService projectService;
 
-    public TaskServiceImpl(TaskMapper taskMapper, ProjectMapper projectMapper, UserMapper userMapper) {
+    public TaskServiceImpl(TaskMapper taskMapper,
+                           ProjectMapper projectMapper,
+                           UserMapper userMapper,
+                           ProjectService projectService) {
         this.taskMapper = taskMapper;
         this.projectMapper = projectMapper;
         this.userMapper = userMapper;
+        this.projectService = projectService;
     }
 
     private void validateTaskUsers(String assignee, String assigner) {
@@ -82,6 +94,48 @@ public class TaskServiceImpl implements TaskService {
                 .stream()
                 .map(TaskResponse::from)
                 .toList();
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<TaskResponse> searchForUser(Long userId, String query) {
+        if (userId == null) {
+            return List.of();
+        }
+        User user = userMapper.findById(userId).orElse(null);
+        if (user == null || user.isDeleted() || user.getStatus() == UserStatus.BLOCKED) {
+            return List.of();
+        }
+
+        String keyword = (query != null && !query.isBlank()) ? query.trim() : null;
+        List<Task> candidates = taskMapper.search(null, null, null, null, null, keyword);
+
+        if (user.getRole() == UserRole.ADMIN || user.getRole() == UserRole.GOD) {
+            return candidates.stream()
+                    .map(TaskResponse::from)
+                    .toList();
+        }
+
+        String username = user.getUsername() != null ? user.getUsername().trim() : "";
+        Set<Long> allowedProjectIds = projectService.searchForUser(userId, null).stream()
+                .map(ProjectResponse::id)
+                .collect(Collectors.toSet());
+
+        return candidates.stream()
+                .filter(task -> isTaskAccessible(task, username, allowedProjectIds))
+                .map(TaskResponse::from)
+                .toList();
+    }
+
+    private boolean isTaskAccessible(Task task, String username, Set<Long> allowedProjectIds) {
+        if (task.getProjectId() != null && allowedProjectIds.contains(task.getProjectId())) {
+            return true;
+        }
+        if (username.isEmpty()) {
+            return false;
+        }
+        return (task.getAssignee() != null && task.getAssignee().trim().equalsIgnoreCase(username))
+                || (task.getAssigner() != null && task.getAssigner().trim().equalsIgnoreCase(username));
     }
 
     @Override

@@ -14,6 +14,8 @@ public interface ProjectService {
 
     List<ProjectResponse> search(ProjectStatus status, String keyword);
 
+    List<ProjectResponse> searchForUser(Long userId, String query);
+
     ProjectResponse update(Long id, ProjectRequest request);
 
     void delete(Long id);
