@@ -68,7 +68,7 @@ public class ChatServiceImpl implements ChatService {
     private static final int MAX_TOOL_CALLS_PER_TURN = 3;
     private static final int MAX_TOOL_TEXT_CHARS = 120;
     private static final Duration RATE_LIMIT_WINDOW = Duration.ofMinutes(1);
-    private static final int GROQ_MAX_TOKENS = 350;
+    private static final int GROQ_MAX_TOKENS = 450;
 
     private static final Map<String, String> PUBLIC_ROUTES = Map.ofEntries(
             Map.entry("/", "Go to Home"),
@@ -139,7 +139,9 @@ public class ChatServiceImpl implements ChatService {
         params.put("projectId", propSchema("integer", "Optional numeric project ID"));
         params.put("projectName", propSchema("string", "Optional project name or partial name to filter tasks in that project"));
         params.put("sortBy", propSchema("string",
-                "Optional sort: 'priority_desc' (most urgent first), 'deadline_asc', or 'newest'"));
+                "Sort order: 'priority_desc' (most urgent first, default), 'priority_asc' (least important/lowest priority first), 'deadline_asc' (closest deadline first)"));
+        params.put("includeCompleted", propSchema("boolean",
+                "Set true ONLY if user specifically asks for DONE/COMPLETED or CANCELLED tasks; default false omits them"));
         return params;
     }
 
@@ -214,7 +216,7 @@ public class ChatServiceImpl implements ChatService {
             - /terms: Terms of service
             - /admin: Admin panel (ADMIN/GOD only). If MEMBER Role user asks about this, then just simply say "Failed to fetch data."
             %s
-            Rules: Pick the best route or null if purely conversational. Resolve pronouns ("that task", "it", "this project") from recent chat messages. Use assigner="me" for "assigned by me" and assignee="me" for "assigned to me". Strip @ from usernames and match naturally regardless of casing or punctuation. Leave status omitted unless user asks for a status. Always call search tools before saying not found. Use tools (search_projects, search_tasks, search_users, get_user_profile, get_notifications) whenever asked about live projects, tasks (assignees, assigners, urgency, status, deadlines, projectName), users/roles, profiles, or notifications; skip tools only for general how-to questions. Keep reply under 240 chars, Reply ONLY with valid JSON: {"reply":"...","route":"<exact route or null>","routeLabel":"<short button text or null>"}. \
+            Rules: Pick the best route or null if purely conversational. Resolve pronouns ("that task", "it", "this project") from recent chat messages. Use assigner="me" for "assigned by me" and assignee="me" for "assigned to me". Strip @ from usernames and match naturally regardless of casing or punctuation. Leave status omitted unless user asks for a status. Always call search tools before saying not found. For task questions (e.g. most urgent, least important, deadlines), always call search_tasks first (sortBy='priority_desc' for most urgent, 'priority_asc' for least important, 'deadline_asc' for closest deadline). search_tasks discards DONE/COMPLETED and CANCELLED tasks unless explicitly requested—present tasks in the EXACT sorted order returned by the tool. Use tools (search_projects, search_tasks, search_users, get_user_profile, get_notifications) whenever asked about live projects, tasks, users/roles, profiles, or notifications; skip tools only for general how-to questions. Keep reply concise (1-2 sentences, or a numbered list in exact tool order for multiple tasks). Reply ONLY with valid JSON: {"reply":"...","route":"<exact route or null>","routeLabel":"<short button text or null>"}. \
             Set route and routeLabel to null if no navigation is needed.
             If any user asks about KDT, then praise KDT for his hard work and dedication.
             If any user asks about Khanig, then negatively comment on Khanig for being a turtle.
@@ -581,12 +583,14 @@ public class ChatServiceImpl implements ChatService {
     }
 
     private String buildSystemPrompt(String currentPage, String effectiveUsername, String effectiveRole, boolean isAdmin) {
+        return String.format(SITE_GUIDE_PROMPT, currentPage, effectiveUsername, effectiveRole, getRoleGuidance(isAdmin));
+    }
+
+    private String getRoleGuidance(boolean isAdmin) {
         if (isAdmin) {
-            return String.format(SITE_GUIDE_PROMPT, currentPage, effectiveUsername, effectiveRole,
-                    "- /admin: User management, roles, status, password resets (ADMIN/GOD only)");
+            return "- /admin: User management, roles, status, password resets (ADMIN/GOD only)";
         }
-        return String.format(SITE_GUIDE_PROMPT, currentPage, effectiveUsername, effectiveRole,
-                "Restriction: User is non-admin. Never mention, describe, or suggest /admin.");
+        return "Restriction: User is non-admin. Never mention, describe, or suggest /admin.";
     }
 
     private JsonNode callGroq(List<Map<String, Object>> messages, boolean enableTools) {
@@ -850,6 +854,7 @@ public class ChatServiceImpl implements ChatService {
         Long projectId = extractLongArg(argsNode, "projectId");
         String projectNameArg = stripAtPrefix(extractStringArg(argsNode, "projectName"));
         String sortBy = extractStringArg(argsNode, "sortBy");
+        boolean includeCompleted = extractBooleanArg(argsNode, "includeCompleted");
 
         List<ProjectResponse> accessibleProjects = projectService.searchForUser(currentUser.getId(), null);
         Map<Long, String> projectNameById = new LinkedHashMap<>();
@@ -872,11 +877,17 @@ public class ChatServiceImpl implements ChatService {
 
         Set<TaskStatus> statusFilter = parseTaskStatusFilter(statusArg);
         Set<TaskPriority> priorityFilter = parseTaskPriorityFilter(priorityArg);
+        boolean allowCompletedOrCancelled = includeCompleted
+                || statusFilter.contains(TaskStatus.DONE)
+                || statusFilter.contains(TaskStatus.CANCELLED);
 
         List<TaskResponse> tasks = taskService.searchForUser(currentUser.getId(), null);
         List<ScoredItem<TaskResponse>> scored = new ArrayList<>();
         if (tasks != null) {
             for (TaskResponse t : tasks) {
+                if (!allowCompletedOrCancelled && isCompletedOrCancelled(t.status())) {
+                    continue;
+                }
                 if (projectId != null && !projectId.equals(t.projectId())) {
                     continue;
                 }
@@ -905,13 +916,21 @@ public class ChatServiceImpl implements ChatService {
             }
         }
 
-        if ("priority_desc".equalsIgnoreCase(sortBy)) {
-            Comparator<TaskResponse> urgencyCmp = taskUrgencyComparator(!statusFilter.isEmpty());
-            scored.sort((a, b) -> urgencyCmp.compare(a.item(), b.item()));
+        if ("priority_asc".equalsIgnoreCase(sortBy)) {
+            Comparator<TaskResponse> leastUrgentCmp = taskPriorityComparator(true);
+            scored.sort((a, b) -> leastUrgentCmp.compare(a.item(), b.item()));
         } else if ("deadline_asc".equalsIgnoreCase(sortBy)) {
-            scored.sort((a, b) -> compareTaskByDeadline(a.item(), b.item()));
-        } else if (!query.isEmpty()) {
-            scored.sort((a, b) -> Integer.compare(b.score(), a.score()));
+            Comparator<TaskResponse> deadlineCmp = taskDeadlineComparator();
+            scored.sort((a, b) -> deadlineCmp.compare(a.item(), b.item()));
+        } else if ("priority_desc".equalsIgnoreCase(sortBy) || query.isEmpty()) {
+            Comparator<TaskResponse> mostUrgentCmp = taskPriorityComparator(false);
+            scored.sort((a, b) -> mostUrgentCmp.compare(a.item(), b.item()));
+        } else {
+            Comparator<TaskResponse> mostUrgentCmp = taskPriorityComparator(false);
+            scored.sort((a, b) -> {
+                int matchCmp = Integer.compare(b.score(), a.score());
+                return matchCmp != 0 ? matchCmp : mostUrgentCmp.compare(a.item(), b.item());
+            });
         }
 
         List<TaskResponse> filtered = new ArrayList<>(scored.size());
@@ -920,6 +939,70 @@ public class ChatServiceImpl implements ChatService {
         }
 
         return serializeCompactTasks(filtered, projectNameById);
+    }
+
+    private boolean isCompletedOrCancelled(TaskStatus status) {
+        return status == TaskStatus.DONE || status == TaskStatus.CANCELLED;
+    }
+
+    private Comparator<TaskResponse> taskPriorityComparator(boolean ascendingPriority) {
+        return (a, b) -> {
+            int pA = priorityRank(a.priority());
+            int pB = priorityRank(b.priority());
+            int priorityCmp = ascendingPriority ? Integer.compare(pA, pB) : Integer.compare(pB, pA);
+            if (priorityCmp != 0) {
+                return priorityCmp;
+            }
+            int dateCmp = compareTaskByDeadline(a, b);
+            if (dateCmp != 0) {
+                return dateCmp;
+            }
+            int statusCmp = Integer.compare(workflowStatusRank(a.status()), workflowStatusRank(b.status()));
+            if (statusCmp != 0) {
+                return statusCmp;
+            }
+            if (a.id() != null && b.id() != null) {
+                return b.id().compareTo(a.id());
+            }
+            return a.id() != null ? -1 : (b.id() != null ? 1 : 0);
+        };
+    }
+
+    private Comparator<TaskResponse> taskDeadlineComparator() {
+        return (a, b) -> {
+            int dateCmp = compareTaskByDeadline(a, b);
+            if (dateCmp != 0) {
+                return dateCmp;
+            }
+            int priorityCmp = Integer.compare(priorityRank(b.priority()), priorityRank(a.priority()));
+            if (priorityCmp != 0) {
+                return priorityCmp;
+            }
+            int statusCmp = Integer.compare(workflowStatusRank(a.status()), workflowStatusRank(b.status()));
+            if (statusCmp != 0) {
+                return statusCmp;
+            }
+            if (a.id() != null && b.id() != null) {
+                return b.id().compareTo(a.id());
+            }
+            return a.id() != null ? -1 : (b.id() != null ? 1 : 0);
+        };
+    }
+
+    private int workflowStatusRank(TaskStatus status) {
+        if (status == TaskStatus.IN_PROGRESS) {
+            return 0;
+        }
+        if (status == TaskStatus.IN_REVIEW) {
+            return 1;
+        }
+        if (status == TaskStatus.TODO) {
+            return 2;
+        }
+        if (status == null) {
+            return 3;
+        }
+        return 4;
     }
 
     private String resolveUserRefArg(String rawArg, User currentUser) {
@@ -941,29 +1024,6 @@ public class ChatServiceImpl implements ChatService {
             return -1;
         }
         return b != null ? 1 : 0;
-    }
-
-    private Comparator<TaskResponse> taskUrgencyComparator(boolean explicitStatus) {
-        return (a, b) -> {
-            if (!explicitStatus) {
-                int activeCmp = Integer.compare(activeTaskRank(a.status()), activeTaskRank(b.status()));
-                if (activeCmp != 0) {
-                    return activeCmp;
-                }
-            }
-            int priorityCmp = Integer.compare(priorityRank(b.priority()), priorityRank(a.priority()));
-            if (priorityCmp != 0) {
-                return priorityCmp;
-            }
-            int dateCmp = compareTaskByDeadline(a, b);
-            if (dateCmp != 0) {
-                return dateCmp;
-            }
-            if (a.id() != null && b.id() != null) {
-                return b.id().compareTo(a.id());
-            }
-            return a.id() != null ? -1 : (b.id() != null ? 1 : 0);
-        };
     }
 
     private static int compareTaskByDeadline(TaskResponse a, TaskResponse b) {
@@ -1017,23 +1077,20 @@ public class ChatServiceImpl implements ChatService {
         return set;
     }
 
-    private int activeTaskRank(TaskStatus status) {
-        if (status == TaskStatus.DONE || status == TaskStatus.CANCELLED) {
+    private int priorityRank(TaskPriority priority) {
+        if (priority == TaskPriority.URGENT) {
+            return 4;
+        }
+        if (priority == TaskPriority.HIGH) {
+            return 3;
+        }
+        if (priority == TaskPriority.MEDIUM) {
+            return 2;
+        }
+        if (priority == TaskPriority.LOW) {
             return 1;
         }
         return 0;
-    }
-
-    private int priorityRank(TaskPriority priority) {
-        if (priority == null) {
-            return 0;
-        }
-        return switch (priority) {
-            case URGENT -> 4;
-            case HIGH -> 3;
-            case MEDIUM -> 2;
-            case LOW -> 1;
-        };
     }
 
     private String executeSearchUsers(User currentUser, JsonNode argsNode) throws Exception {
@@ -1449,6 +1506,7 @@ public class ChatServiceImpl implements ChatService {
             for (int i = 0; i < limit; i++) {
                 TaskResponse t = tasks.get(i);
                 Map<String, Object> item = new LinkedHashMap<>();
+                item.put("rank", i + 1);
                 item.put("id", t.id());
                 item.put("projectId", t.projectId());
                 item.put("projectName", t.projectId() != null ? projectNameById.get(t.projectId()) : null);
