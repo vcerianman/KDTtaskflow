@@ -26,8 +26,8 @@ public class UserVoteServiceImpl implements UserVoteService {
     @Override
     @Transactional
     public VoteResponse vote(String currentUsername, Long targetUserId, VoteRequest request) {
-        if (request.voteType() == null || request.voteType() < -100 || request.voteType() > 100) {
-            throw new IllegalArgumentException("Vote score must be between -100 and 100");
+        if (request == null || request.voteType() == null) {
+            throw new IllegalArgumentException("Vote score is required");
         }
 
         User voter = userMapper.findByUsername(currentUsername)

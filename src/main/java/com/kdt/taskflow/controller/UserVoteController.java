@@ -21,7 +21,7 @@ public class UserVoteController {
 
     /**
      * POST /api/users/{targetUserId}/vote
-     * Vote with a score between -100 and 100 on a user. Upserts if already voted.
+     * Vote with any integer score on a user. Upserts if already voted.
      */
     @PostMapping("/vote")
     public VoteResponse vote(

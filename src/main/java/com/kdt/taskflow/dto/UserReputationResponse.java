@@ -6,6 +6,6 @@ public record UserReputationResponse(
         long likes,
         long dislikes,
         long reputationScore,
-        Integer myVote // between -100 and 100, or null if current user hasn't voted
+        Integer myVote // integer vote score, or null if current user hasn't voted
 ) {
 }

@@ -5,7 +5,7 @@ import java.time.OffsetDateTime;
 public class UserVote {
     private Long voterId;
     private Long targetId;
-    private Integer voteType; // vote score between -100 and 100
+    private Integer voteType; // integer vote score
     private OffsetDateTime createdAt;
     private OffsetDateTime updatedAt;
 
