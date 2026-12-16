@@ -535,8 +535,12 @@ class ChatServiceImplTest {
         when(taskService.searchForUser(42L, null)).thenReturn(List.of(
                 new TaskResponse(1L, 1L, "Old Done Urgent", "desc", TaskStatus.DONE, TaskPriority.URGENT,
                         "bob", "kdt", LocalDate.of(2026, 12, 1), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(4L, 1L, "Cancelled Urgent", "desc", TaskStatus.CANCELLED, TaskPriority.URGENT,
+                        "bob", "kdt", LocalDate.of(2026, 12, 1), OffsetDateTime.now(), OffsetDateTime.now()),
                 new TaskResponse(2L, 1L, "Low Task", "desc", TaskStatus.TODO, TaskPriority.LOW,
                         "bob", "kdt", LocalDate.of(2026, 12, 2), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(5L, 1L, "Later Urgent", "desc", TaskStatus.TODO, TaskPriority.URGENT,
+                        "bob", "kdt", LocalDate.of(2026, 12, 25), OffsetDateTime.now(), OffsetDateTime.now()),
                 new TaskResponse(3L, 1L, "Eternally...", "desc", TaskStatus.IN_PROGRESS, TaskPriority.URGENT,
                         "KDT", "Khanig", LocalDate.of(2026, 12, 12), OffsetDateTime.now(), OffsetDateTime.now())
         ));
@@ -561,14 +565,16 @@ class ChatServiceImplTest {
         assertEquals("/tasks", res.route());
         var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
         var tasksArray = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
-        // Old Done Urgent (DONE) is discarded; active tasks remain in sorted order
-        assertEquals(2, tasksArray.size());
+        // DONE and CANCELLED are discarded; remaining 3 are ordered URGENT (by closest deadline) then LOW
+        assertEquals(3, tasksArray.size());
         assertEquals(1, tasksArray.get(0).get("rank").asInt());
         assertEquals("Eternally...", tasksArray.get(0).get("title").asText());
         assertEquals("KDT", tasksArray.get(0).get("assignee").asText());
         assertEquals("Khanig", tasksArray.get(0).get("assigner").asText());
         assertEquals(2, tasksArray.get(1).get("rank").asInt());
-        assertEquals("Low Task", tasksArray.get(1).get("title").asText());
+        assertEquals("Later Urgent", tasksArray.get(1).get("title").asText());
+        assertEquals(3, tasksArray.get(2).get("rank").asInt());
+        assertEquals("Low Task", tasksArray.get(2).get("title").asText());
         mockServer.verify();
     }
 
@@ -910,132 +916,104 @@ class ChatServiceImplTest {
     }
 
     @Test
-    void chatSearchTasksSortsByPriorityThenDeadlineAndDiscardsDoneAndCancelled() throws Exception {
+    void chatSearchTasksSupportsLeastImportantPriorityAscAndClosestDeadline() throws Exception {
         User alice = makeUser(42L, "alice", UserRole.MEMBER);
         when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
         when(taskService.searchForUser(42L, null)).thenReturn(List.of(
-                new TaskResponse(1L, 1L, "Cancelled Urgent", "d", TaskStatus.CANCELLED, TaskPriority.URGENT,
-                        "alice", "kdt", LocalDate.of(2026, 12, 16), OffsetDateTime.now(), OffsetDateTime.now()),
-                new TaskResponse(2L, 1L, "Completed Urgent", "d", TaskStatus.DONE, TaskPriority.URGENT,
-                        "alice", "kdt", LocalDate.of(2026, 12, 16), OffsetDateTime.now(), OffsetDateTime.now()),
-                new TaskResponse(3L, 1L, "Urgent Later", "d", TaskStatus.TODO, TaskPriority.URGENT,
-                        "alice", "kdt", LocalDate.of(2026, 12, 22), OffsetDateTime.now(), OffsetDateTime.now()),
-                new TaskResponse(4L, 1L, "Urgent Sooner", "d", TaskStatus.IN_PROGRESS, TaskPriority.URGENT,
-                        "alice", "kdt", LocalDate.of(2026, 12, 18), OffsetDateTime.now(), OffsetDateTime.now()),
-                new TaskResponse(5L, 1L, "High Soon", "d", TaskStatus.TODO, TaskPriority.HIGH,
-                        "alice", "kdt", LocalDate.of(2026, 12, 17), OffsetDateTime.now(), OffsetDateTime.now()),
-                new TaskResponse(6L, 1L, "Low Task", "d", TaskStatus.TODO, TaskPriority.LOW,
-                        "alice", "kdt", LocalDate.of(2026, 12, 19), OffsetDateTime.now(), OffsetDateTime.now())
-        ));
-
-        AtomicReference<String> secondCallBody = new AtomicReference<>();
-        String firstToolCall = """
-                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_m1","type":"function","function":{"name":"search_tasks","arguments":"{\\"assignee\\":\\"me\\",\\"sortBy\\":\\"priority_desc\\"}"}}]}}]}
-                """;
-        String secondFinal = """
-                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"1. Urgent Sooner 2. Urgent Later 3. High Soon 4. Low Task\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
-                """;
-
-        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
-        mockServer.expect(requestTo(GROQ_URL))
-                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
-                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
-
-        ChatResponse res = chatService.chat(
-                new ChatRequest(List.of(new ChatMessageDto("user", "what tasks are the most urgent to me")), "/home", "MEMBER"),
-                "alice");
-
-        assertEquals("/tasks", res.route());
-        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
-        var tasksArray = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
-        assertEquals(4, tasksArray.size());
-        assertEquals("Urgent Sooner", tasksArray.get(0).get("title").asText());
-        assertEquals(1, tasksArray.get(0).get("rank").asInt());
-        assertEquals("Urgent Later", tasksArray.get(1).get("title").asText());
-        assertEquals(2, tasksArray.get(1).get("rank").asInt());
-        assertEquals("High Soon", tasksArray.get(2).get("title").asText());
-        assertEquals(3, tasksArray.get(2).get("rank").asInt());
-        assertEquals("Low Task", tasksArray.get(3).get("title").asText());
-        assertEquals(4, tasksArray.get(3).get("rank").asInt());
-        mockServer.verify();
-    }
-
-    @Test
-    void chatSearchTasksSupportsLeastImportantPriorityAscSorting() throws Exception {
-        User alice = makeUser(42L, "alice", UserRole.MEMBER);
-        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
-        when(taskService.searchForUser(42L, null)).thenReturn(List.of(
-                new TaskResponse(1L, 1L, "Done Low", "d", TaskStatus.DONE, TaskPriority.LOW,
-                        "alice", "kdt", LocalDate.of(2026, 12, 17), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(1L, 1L, "Cancelled Low", "d", TaskStatus.CANCELLED, TaskPriority.LOW,
+                        "alice", "kdt", LocalDate.of(2026, 12, 1), OffsetDateTime.now(), OffsetDateTime.now()),
                 new TaskResponse(2L, 1L, "Low Later", "d", TaskStatus.TODO, TaskPriority.LOW,
                         "alice", "kdt", LocalDate.of(2026, 12, 25), OffsetDateTime.now(), OffsetDateTime.now()),
-                new TaskResponse(3L, 1L, "Low Sooner", "d", TaskStatus.TODO, TaskPriority.LOW,
+                new TaskResponse(3L, 1L, "Low Soon", "d", TaskStatus.IN_PROGRESS, TaskPriority.LOW,
                         "alice", "kdt", LocalDate.of(2026, 12, 18), OffsetDateTime.now(), OffsetDateTime.now()),
-                new TaskResponse(4L, 1L, "Medium Task", "d", TaskStatus.IN_PROGRESS, TaskPriority.MEDIUM,
-                        "alice", "kdt", LocalDate.of(2026, 12, 17), OffsetDateTime.now(), OffsetDateTime.now()),
-                new TaskResponse(5L, 1L, "Urgent Task", "d", TaskStatus.TODO, TaskPriority.URGENT,
+                new TaskResponse(4L, 1L, "Urgent Soonest", "d", TaskStatus.TODO, TaskPriority.URGENT,
                         "alice", "kdt", LocalDate.of(2026, 12, 17), OffsetDateTime.now(), OffsetDateTime.now())
         ));
 
-        AtomicReference<String> secondCallBody = new AtomicReference<>();
-        String firstToolCall = """
-                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_l1","type":"function","function":{"name":"search_tasks","arguments":"{\\"assignee\\":\\"me\\",\\"sortBy\\":\\"priority_asc\\"}"}}]}}]}
+        AtomicReference<String> leastBody = new AtomicReference<>();
+        String leastTool = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_least","type":"function","function":{"name":"search_tasks","arguments":"{\\"assignee\\":\\"me\\",\\"sortBy\\":\\"priority_asc\\"}"}}]}}]}
                 """;
-        String secondFinal = """
-                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"1. Low Sooner 2. Low Later 3. Medium Task 4. Urgent Task\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
+        String leastFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Least urgent: Low Soon, Low Later, Urgent Soonest.\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
                 """;
 
-        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(leastTool, MediaType.APPLICATION_JSON));
         mockServer.expect(requestTo(GROQ_URL))
-                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
-                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+                .andExpect(req -> leastBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(leastFinal, MediaType.APPLICATION_JSON));
 
         chatService.chat(
-                new ChatRequest(List.of(new ChatMessageDto("user", "what tasks are the least important to me")), "/home", "MEMBER"),
+                new ChatRequest(List.of(new ChatMessageDto("user", "what tasks are least important to me")), "/tasks", "MEMBER"),
                 "alice");
 
-        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
-        var tasksArray = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
-        assertEquals(4, tasksArray.size());
-        assertEquals("Low Sooner", tasksArray.get(0).get("title").asText());
-        assertEquals("Low Later", tasksArray.get(1).get("title").asText());
-        assertEquals("Medium Task", tasksArray.get(2).get("title").asText());
-        assertEquals("Urgent Task", tasksArray.get(3).get("title").asText());
+        var leastMsgs = objectMapper.readTree(leastBody.get()).get("messages");
+        var leastArray = objectMapper.readTree(leastMsgs.get(leastMsgs.size() - 1).get("content").asText());
+        assertEquals(3, leastArray.size());
+        assertEquals("Low Soon", leastArray.get(0).get("title").asText());
+        assertEquals("Low Later", leastArray.get(1).get("title").asText());
+        assertEquals("Urgent Soonest", leastArray.get(2).get("title").asText());
+
+        // Verify deadline_asc puts closest deadline first
+        AtomicReference<String> deadlineBody = new AtomicReference<>();
+        String deadlineTool = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_dl","type":"function","function":{"name":"search_tasks","arguments":"{\\"assignee\\":\\"me\\",\\"sortBy\\":\\"deadline_asc\\"}"}}]}}]}
+                """;
+        String deadlineFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Soonest deadline: Urgent Soonest, Low Soon, Low Later.\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
+                """;
+
+        mockServer.reset();
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(deadlineTool, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> deadlineBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(deadlineFinal, MediaType.APPLICATION_JSON));
+
+        chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "which of my tasks have the closest deadline")), "/tasks", "MEMBER"),
+                "alice");
+
+        var dlMsgs = objectMapper.readTree(deadlineBody.get()).get("messages");
+        var dlArray = objectMapper.readTree(dlMsgs.get(dlMsgs.size() - 1).get("content").asText());
+        assertEquals(3, dlArray.size());
+        assertEquals("Urgent Soonest", dlArray.get(0).get("title").asText());
+        assertEquals("Low Soon", dlArray.get(1).get("title").asText());
+        assertEquals("Low Later", dlArray.get(2).get("title").asText());
         mockServer.verify();
     }
 
     @Test
-    void chatSearchTasksIncludesDoneWhenExplicitlyRequested() throws Exception {
+    void chatSearchTasksAllowsExplicitCompletedFilterWhenAsked() throws Exception {
         User alice = makeUser(42L, "alice", UserRole.MEMBER);
         when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
         when(taskService.searchForUser(42L, null)).thenReturn(List.of(
-                new TaskResponse(1L, 1L, "Done Task", "d", TaskStatus.DONE, TaskPriority.HIGH,
-                        "alice", "kdt", LocalDate.of(2026, 12, 17), OffsetDateTime.now(), OffsetDateTime.now()),
-                new TaskResponse(2L, 1L, "Todo Task", "d", TaskStatus.TODO, TaskPriority.HIGH,
-                        "alice", "kdt", LocalDate.of(2026, 12, 18), OffsetDateTime.now(), OffsetDateTime.now())
+                new TaskResponse(1L, 1L, "Done Task", "d", TaskStatus.DONE, TaskPriority.MEDIUM,
+                        "alice", "kdt", LocalDate.of(2026, 12, 10), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(2L, 1L, "Open Task", "d", TaskStatus.TODO, TaskPriority.HIGH,
+                        "alice", "kdt", LocalDate.of(2026, 12, 15), OffsetDateTime.now(), OffsetDateTime.now())
         ));
 
-        AtomicReference<String> secondCallBody = new AtomicReference<>();
-        String firstToolCall = """
-                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_d1","type":"function","function":{"name":"search_tasks","arguments":"{\\"status\\":\\"DONE\\"}"}}]}}]}
+        AtomicReference<String> bodyRef = new AtomicReference<>();
+        String toolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_done","type":"function","function":{"name":"search_tasks","arguments":"{\\"status\\":\\"COMPLETED\\"}"}}]}}]}
                 """;
-        String secondFinal = """
-                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Done Task is completed.\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
+        String finalReply = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Completed: Done Task.\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
                 """;
 
-        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(firstToolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(toolCall, MediaType.APPLICATION_JSON));
         mockServer.expect(requestTo(GROQ_URL))
-                .andExpect(req -> secondCallBody.set(req.getBody().toString()))
-                .andRespond(withSuccess(secondFinal, MediaType.APPLICATION_JSON));
+                .andExpect(req -> bodyRef.set(req.getBody().toString()))
+                .andRespond(withSuccess(finalReply, MediaType.APPLICATION_JSON));
 
         chatService.chat(
                 new ChatRequest(List.of(new ChatMessageDto("user", "show my completed tasks")), "/tasks", "MEMBER"),
                 "alice");
 
-        var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
-        var tasksArray = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
-        assertEquals(1, tasksArray.size());
-        assertEquals("Done Task", tasksArray.get(0).get("title").asText());
+        var msgs = objectMapper.readTree(bodyRef.get()).get("messages");
+        var arr = objectMapper.readTree(msgs.get(msgs.size() - 1).get("content").asText());
+        assertEquals(1, arr.size());
+        assertEquals("Done Task", arr.get(0).get("title").asText());
         mockServer.verify();
     }
 
