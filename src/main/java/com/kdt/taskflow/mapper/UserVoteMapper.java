@@ -14,10 +14,13 @@ public interface UserVoteMapper {
     Optional<UserVote> findByVoterAndTarget(@Param("voterId") Long voterId,
                                             @Param("targetId") Long targetId);
 
-    long countLikesByTargetId(@Param("targetId") Long targetId);
+    /** Sum of all positive vote values (upvotes) received by target user. */
+    long sumLikesByTargetId(@Param("targetId") Long targetId);
 
-    long countDislikesByTargetId(@Param("targetId") Long targetId);
+    /** Sum of absolute negative vote values (downvotes) received by target user. */
+    long sumDislikesByTargetId(@Param("targetId") Long targetId);
 
+    /** Net sum of all vote values received by target user. */
     long sumScoreByTargetId(@Param("targetId") Long targetId);
 
     int delete(@Param("voterId") Long voterId,

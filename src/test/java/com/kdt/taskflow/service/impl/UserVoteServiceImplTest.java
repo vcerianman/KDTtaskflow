@@ -81,22 +81,26 @@ class UserVoteServiceImplTest {
         User target = makeUser(2L, "bob");
         when(userMapper.findById(2L)).thenReturn(Optional.of(target));
         when(userMapper.findByUsername("alice")).thenReturn(Optional.of(voter));
-        when(userVoteMapper.countLikesByTargetId(2L)).thenReturn(3L);
-        when(userVoteMapper.countDislikesByTargetId(2L)).thenReturn(1L);
+        when(userVoteMapper.sumLikesByTargetId(2L)).thenReturn(650L);
+        when(userVoteMapper.sumDislikesByTargetId(2L)).thenReturn(100L);
         when(userVoteMapper.sumScoreByTargetId(2L)).thenReturn(550L);
         when(userVoteMapper.findByVoterAndTarget(1L, 2L)).thenReturn(Optional.of(new UserVote(1L, 2L, 250)));
 
         UserReputationResponse rep = userVoteService.getReputation(2L, "alice");
         assertEquals(2L, rep.targetId());
         assertEquals("bob", rep.targetUsername());
-        assertEquals(3L, rep.likes());
-        assertEquals(1L, rep.dislikes());
+        assertEquals(650L, rep.likes());
+        assertEquals(100L, rep.dislikes());
         assertEquals(550L, rep.reputationScore());
         assertEquals(250, rep.myVote());
 
+        when(userVoteMapper.sumLikesByTargetId(2L)).thenReturn(0L);
+        when(userVoteMapper.sumDislikesByTargetId(2L)).thenReturn(999L);
         when(userVoteMapper.sumScoreByTargetId(2L)).thenReturn(-999L);
         when(userVoteMapper.findByVoterAndTarget(1L, 2L)).thenReturn(Optional.of(new UserVote(1L, 2L, -999)));
         UserReputationResponse negativeRep = userVoteService.getReputation(2L, "alice");
+        assertEquals(0L, negativeRep.likes());
+        assertEquals(999L, negativeRep.dislikes());
         assertEquals(-999L, negativeRep.reputationScore());
         assertEquals(-999, negativeRep.myVote());
     }

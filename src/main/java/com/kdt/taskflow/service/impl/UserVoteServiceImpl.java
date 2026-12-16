@@ -67,8 +67,8 @@ public class UserVoteServiceImpl implements UserVoteService {
         User targetUser = userMapper.findById(targetUserId)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found id=" + targetUserId));
 
-        long likes = userVoteMapper.countLikesByTargetId(targetUserId);
-        long dislikes = userVoteMapper.countDislikesByTargetId(targetUserId);
+        long likes = userVoteMapper.sumLikesByTargetId(targetUserId);
+        long dislikes = userVoteMapper.sumDislikesByTargetId(targetUserId);
         long score = userVoteMapper.sumScoreByTargetId(targetUserId);
 
         Integer myVote = null;

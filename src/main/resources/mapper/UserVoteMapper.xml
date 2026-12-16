@@ -31,20 +31,20 @@
         WHERE voter_id = #{voterId} AND target_id = #{targetId}
     </select>
 
-    <select id="countLikesByTargetId" resultType="long">
-        SELECT COUNT(*)
+    <select id="sumLikesByTargetId" resultType="long">
+        SELECT COALESCE(SUM(vote_type::bigint), 0)
         FROM user_vote
         WHERE target_id = #{targetId} AND vote_type > 0
     </select>
 
-    <select id="countDislikesByTargetId" resultType="long">
-        SELECT COUNT(*)
+    <select id="sumDislikesByTargetId" resultType="long">
+        SELECT COALESCE(SUM(-vote_type::bigint), 0)
         FROM user_vote
         WHERE target_id = #{targetId} AND vote_type &lt; 0
     </select>
 
     <select id="sumScoreByTargetId" resultType="long">
-        SELECT COALESCE(SUM(vote_type), 0)
+        SELECT COALESCE(SUM(vote_type::bigint), 0)
         FROM user_vote
         WHERE target_id = #{targetId}
     </select>
