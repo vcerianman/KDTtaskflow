@@ -1017,6 +1017,192 @@ class ChatServiceImplTest {
         mockServer.verify();
     }
 
+    @Test
+    void chatSearchTasksAssignerMeDiscardsFinishedAndSortsByDeadlineThenUrgency() throws Exception {
+        User kdt = makeUser(1L, "KDT", UserRole.GOD);
+        when(userMapper.findByUsername("KDT")).thenReturn(Optional.of(kdt));
+        when(taskService.searchForUser(1L, null)).thenReturn(List.of(
+                new TaskResponse(1L, 1L, "Done Assigned", "d", TaskStatus.DONE, TaskPriority.URGENT,
+                        "Khanig", "KDT", LocalDate.of(2026, 12, 1), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(2L, 1L, "Cancelled Assigned", "d", TaskStatus.CANCELLED, TaskPriority.URGENT,
+                        "Khanig", "KDT", LocalDate.of(2026, 12, 1), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(3L, 1L, "Assigned To Me Not By Me", "d", TaskStatus.IN_PROGRESS, TaskPriority.URGENT,
+                        "KDT", "Khanig", LocalDate.of(2026, 12, 2), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(4L, 1L, "Later Urgent By Me", "d", TaskStatus.TODO, TaskPriority.URGENT,
+                        "alice", "KDT", LocalDate.of(2026, 12, 28), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(5L, 1L, "Soon Urgent By Me", "d", TaskStatus.IN_PROGRESS, TaskPriority.URGENT,
+                        "Khanig", "KDT", LocalDate.of(2026, 12, 19), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(6L, 1L, "Soon High By Me", "d", TaskStatus.TODO, TaskPriority.HIGH,
+                        "bob", "KDT", LocalDate.of(2026, 12, 18), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(7L, 1L, "Soon Low By Me", "d", TaskStatus.TODO, TaskPriority.LOW,
+                        "bob", "KDT", LocalDate.of(2026, 12, 18), OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> bodyRef = new AtomicReference<>();
+        String toolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_assigned_by_me","type":"function","function":{"name":"search_tasks","arguments":"{\\"assigner\\":\\"me\\"}"}}]}}]}
+                """;
+        String finalReply = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"1. Soon Urgent By Me, 2. Later Urgent By Me, 3. Soon High By Me, 4. Soon Low By Me.\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(toolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> bodyRef.set(req.getBody().toString()))
+                .andRespond(withSuccess(finalReply, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "what tasks did i assign")), "/tasks", "GOD"),
+                "KDT");
+
+        assertEquals("/tasks", res.route());
+        var msgs = objectMapper.readTree(bodyRef.get()).get("messages");
+        var arr = objectMapper.readTree(msgs.get(msgs.size() - 1).get("content").asText());
+        assertEquals(4, arr.size());
+        assertEquals(1, arr.get(0).get("rank").asInt());
+        assertEquals("Soon Urgent By Me", arr.get(0).get("title").asText());
+        assertEquals(2, arr.get(1).get("rank").asInt());
+        assertEquals("Later Urgent By Me", arr.get(1).get("title").asText());
+        assertEquals(3, arr.get(2).get("rank").asInt());
+        assertEquals("Soon High By Me", arr.get(2).get("title").asText());
+        assertEquals(4, arr.get(3).get("rank").asInt());
+        assertEquals("Soon Low By Me", arr.get(3).get("title").asText());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatSearchTasksDistinguishesExactUsernameFromPrefixMatch() throws Exception {
+        User kdt = makeUser(1L, "KDT", UserRole.GOD);
+        when(userMapper.findByUsername("KDT")).thenReturn(Optional.of(kdt));
+        when(userMapper.findByUsername("Khanig")).thenReturn(Optional.empty());
+        when(userService.search(null, null, null)).thenReturn(List.of(
+                new UserResponse(2L, "Khanig", "kh@example.com", "Khang nig", List.of(), List.of(),
+                        UserRole.MEMBER, UserStatus.ACTIVE, null, null, null, null, false, OffsetDateTime.now(), OffsetDateTime.now()),
+                new UserResponse(3L, "KhanigHater", "kh2@example.com", "Khanig Hater", List.of(), List.of(),
+                        UserRole.MEMBER, UserStatus.ACTIVE, null, null, null, null, false, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+        when(taskService.searchForUser(1L, null)).thenReturn(List.of(
+                new TaskResponse(10L, 1L, "Khanig Task", "d", TaskStatus.TODO, TaskPriority.HIGH,
+                        "Khanig", "KDT", LocalDate.of(2026, 12, 20), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(11L, 1L, "KhanigHater Task", "d", TaskStatus.TODO, TaskPriority.URGENT,
+                        "KhanigHater", "KDT", LocalDate.of(2026, 12, 18), OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> bodyRef = new AtomicReference<>();
+        String toolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_exact_user","type":"function","function":{"name":"search_tasks","arguments":"{\\"assignee\\":\\"Khanig\\"}"}}]}}]}
+                """;
+        String finalReply = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Khanig Task is assigned to Khanig.\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(toolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> bodyRef.set(req.getBody().toString()))
+                .andRespond(withSuccess(finalReply, MediaType.APPLICATION_JSON));
+
+        chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "tasks assigned to Khanig")), "/tasks", "GOD"),
+                "KDT");
+
+        var msgs = objectMapper.readTree(bodyRef.get()).get("messages");
+        var arr = objectMapper.readTree(msgs.get(msgs.size() - 1).get("content").asText());
+        assertEquals(1, arr.size());
+        assertEquals("Khanig Task", arr.get(0).get("title").asText());
+        assertEquals("Khanig", arr.get(0).get("assignee").asText());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatSearchTasksResolvesFullNameAndSupportsAliasesAndCombinedFilter() throws Exception {
+        User kdt = makeUser(1L, "KDT", UserRole.GOD);
+        when(userMapper.findByUsername("KDT")).thenReturn(Optional.of(kdt));
+        when(userMapper.findByUsername("Khang nig")).thenReturn(Optional.empty());
+        when(userService.search(null, null, null)).thenReturn(List.of(
+                new UserResponse(2L, "Khanig", "kh@example.com", "Khang nig", List.of(), List.of(),
+                        UserRole.MEMBER, UserStatus.ACTIVE, null, null, null, null, false, OffsetDateTime.now(), OffsetDateTime.now()),
+                new UserResponse(3L, "alice", "al@example.com", "Alice", List.of(), List.of(),
+                        UserRole.MEMBER, UserStatus.ACTIVE, null, null, null, null, false, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+        when(taskService.searchForUser(1L, null)).thenReturn(List.of(
+                new TaskResponse(20L, 1L, "Target Task", "d", TaskStatus.IN_PROGRESS, TaskPriority.HIGH,
+                        "Khanig", "KDT", LocalDate.of(2026, 12, 20), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(21L, 1L, "Alice Task", "d", TaskStatus.IN_PROGRESS, TaskPriority.URGENT,
+                        "alice", "KDT", LocalDate.of(2026, 12, 18), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(22L, 1L, "From Alice To Khanig", "d", TaskStatus.TODO, TaskPriority.URGENT,
+                        "Khanig", "alice", LocalDate.of(2026, 12, 18), OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> bodyRef = new AtomicReference<>();
+        String toolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_alias","type":"function","function":{"name":"search_tasks","arguments":"{\\"query\\":\\"assigned\\",\\"assignedBy\\":\\"myself\\",\\"assignedTo\\":\\"Khang nig\\"}"}}]}}]}
+                """;
+        String finalReply = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Target Task was assigned by KDT to Khanig.\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(toolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> bodyRef.set(req.getBody().toString()))
+                .andRespond(withSuccess(finalReply, MediaType.APPLICATION_JSON));
+
+        chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "tasks I assigned to Khang nig")), "/tasks", "GOD"),
+                "KDT");
+
+        var msgs = objectMapper.readTree(bodyRef.get()).get("messages");
+        var arr = objectMapper.readTree(msgs.get(msgs.size() - 1).get("content").asText());
+        assertEquals(1, arr.size());
+        assertEquals("Target Task", arr.get(0).get("title").asText());
+        assertEquals("KDT", arr.get(0).get("assigner").asText());
+        assertEquals("Khanig", arr.get(0).get("assignee").asText());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatSearchTasksAssignerMeSupportsLeastImportantSort() throws Exception {
+        User kdt = makeUser(1L, "KDT", UserRole.GOD);
+        when(userMapper.findByUsername("KDT")).thenReturn(Optional.of(kdt));
+        when(taskService.searchForUser(1L, null)).thenReturn(List.of(
+                new TaskResponse(30L, 1L, "Done Low", "d", TaskStatus.DONE, TaskPriority.LOW,
+                        "alice", "KDT", LocalDate.of(2026, 12, 17), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(31L, 1L, "Urgent Assigned", "d", TaskStatus.TODO, TaskPriority.URGENT,
+                        "alice", "KDT", LocalDate.of(2026, 12, 18), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(32L, 1L, "Low Later", "d", TaskStatus.TODO, TaskPriority.LOW,
+                        "alice", "KDT", LocalDate.of(2026, 12, 25), OffsetDateTime.now(), OffsetDateTime.now()),
+                new TaskResponse(33L, 1L, "Low Soon", "d", TaskStatus.IN_PROGRESS, TaskPriority.LOW,
+                        "alice", "KDT", LocalDate.of(2026, 12, 19), OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        AtomicReference<String> bodyRef = new AtomicReference<>();
+        String toolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_least_by_me","type":"function","function":{"name":"search_tasks","arguments":"{\\"assigner\\":\\"me\\",\\"sortBy\\":\\"priority_asc\\"}"}}]}}]}
+                """;
+        String finalReply = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Least important assigned: Low Soon, Low Later, Urgent Assigned.\\",\\"route\\":\\"/tasks\\",\\"routeLabel\\":\\"Go to Tasks\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(toolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> bodyRef.set(req.getBody().toString()))
+                .andRespond(withSuccess(finalReply, MediaType.APPLICATION_JSON));
+
+        chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "what are the least important tasks i assigned")), "/tasks", "GOD"),
+                "KDT");
+
+        var msgs = objectMapper.readTree(bodyRef.get()).get("messages");
+        var arr = objectMapper.readTree(msgs.get(msgs.size() - 1).get("content").asText());
+        assertEquals(3, arr.size());
+        assertEquals(1, arr.get(0).get("rank").asInt());
+        assertEquals("Low Soon", arr.get(0).get("title").asText());
+        assertEquals(2, arr.get(1).get("rank").asInt());
+        assertEquals("Low Later", arr.get(1).get("title").asText());
+        assertEquals(3, arr.get(2).get("rank").asInt());
+        assertEquals("Urgent Assigned", arr.get(2).get("title").asText());
+        mockServer.verify();
+    }
+
     private User makeUser(Long id, String username, UserRole role) {
         User user = new User();
         user.setId(id);

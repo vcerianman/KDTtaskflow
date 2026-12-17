@@ -2,6 +2,8 @@ package com.kdt.taskflow.service.impl;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import com.kdt.taskflow.domain.Task;
 import com.kdt.taskflow.domain.TaskPriority;
 import com.kdt.taskflow.domain.TaskStatus;
@@ -18,6 +20,7 @@ import com.kdt.taskflow.mapper.TaskMapper;
 import com.kdt.taskflow.mapper.UserMapper;
 import com.kdt.taskflow.service.ProjectService;
 import com.kdt.taskflow.service.TaskService;
+import com.kdt.taskflow.service.TaskSseService;
 
 import java.util.List;
 import java.util.Set;
@@ -30,15 +33,32 @@ public class TaskServiceImpl implements TaskService {
     private final ProjectMapper projectMapper;
     private final UserMapper userMapper;
     private final ProjectService projectService;
+    private final TaskSseService taskSseService;
 
     public TaskServiceImpl(TaskMapper taskMapper,
                            ProjectMapper projectMapper,
                            UserMapper userMapper,
-                           ProjectService projectService) {
+                           ProjectService projectService,
+                           TaskSseService taskSseService) {
         this.taskMapper = taskMapper;
         this.projectMapper = projectMapper;
         this.userMapper = userMapper;
         this.projectService = projectService;
+        this.taskSseService = taskSseService;
+    }
+
+    private void runAfterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()
+                && TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
     }
 
     private void validateTaskUsers(String assignee, String assigner) {
@@ -65,7 +85,9 @@ public class TaskServiceImpl implements TaskService {
 
         Task task = request.toDomain(targetProjectId);
         taskMapper.insert(task);
-        return getById(task.getId());
+        TaskResponse created = getById(task.getId());
+        runAfterCommit(() -> taskSseService.broadcastCreated(created));
+        return created;
     }
 
     @Override
@@ -144,6 +166,8 @@ public class TaskServiceImpl implements TaskService {
         Task existing = taskMapper.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Cannot find task id=" + id));
 
+        Long previousProjectId = existing.getProjectId();
+
         if (request.projectId() != null) {
             projectMapper.findById(request.projectId())
                     .orElseThrow(() -> new ResourceNotFoundException("Cannot find project id=" + request.projectId()));
@@ -184,16 +208,29 @@ public class TaskServiceImpl implements TaskService {
         if (affected == 0) {
             throw new ResourceNotFoundException("Cannot find task id=" + id);
         }
-        return getById(id);
+        TaskResponse updated = getById(id);
+        if (previousProjectId != null && !previousProjectId.equals(updated.projectId())) {
+            runAfterCommit(() -> {
+                taskSseService.broadcastDeleted(id, previousProjectId);
+                taskSseService.broadcastCreated(updated);
+            });
+        } else {
+            runAfterCommit(() -> taskSseService.broadcastUpdated(updated));
+        }
+        return updated;
     }
 
     @Override
     @Transactional
     public void delete(Long id) {
+        Task existing = taskMapper.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Cannot find task id=" + id));
+
         int affected = taskMapper.deleteById(id);
         if (affected == 0) {
             throw new ResourceNotFoundException("Cannot find task id=" + id);
         }
+        runAfterCommit(() -> taskSseService.broadcastDeleted(id, existing.getProjectId()));
     }
 
     @Override

@@ -100,7 +100,7 @@ public class ChatServiceImpl implements ChatService {
                     List.of()),
             buildMultiParamToolSchema(
                     "search_tasks",
-                    "Search Taskflow tasks visible to the user by keyword, status, priority, assignee, projectId, or sort order (returns assignee/assigner/priority/status/deadline).",
+                    "Search Taskflow tasks visible to the user by keyword, status, priority, assignee, assigner, projectId, projectName, or sort order (returns rank, assignee, assigner, priority, status, deadline).",
                     buildTaskToolParams(),
                     List.of()),
             buildMultiParamToolSchema(
@@ -121,7 +121,8 @@ public class ChatServiceImpl implements ChatService {
 
     private static Map<String, Map<String, Object>> buildProjectToolParams() {
         Map<String, Map<String, Object>> params = new LinkedHashMap<>();
-        params.put("query", propSchema("string", "Project name or keyword (partial names allowed), or empty string for all"));
+        params.put("query",
+                propSchema("string", "Project name or keyword (partial names allowed), or empty string for all"));
         params.put("status", propSchema("string",
                 "Optional status: PLANNING, ACTIVE, ON_HOLD, COMPLETED, ARCHIVED. Omit unless user specifically asks for a status."));
         params.put("sortBy", propSchema("string", "Optional sort: 'deadline_asc' or 'newest'"));
@@ -130,15 +131,20 @@ public class ChatServiceImpl implements ChatService {
 
     private static Map<String, Map<String, Object>> buildTaskToolParams() {
         Map<String, Map<String, Object>> params = new LinkedHashMap<>();
-        params.put("query", propSchema("string", "Task title or keyword (partial names/no punctuation allowed), or empty string for all"));
-        params.put("status", propSchema("string", "Optional status: TODO, IN_PROGRESS, IN_REVIEW (DONE/COMPLETED and CANCELLED are discarded unless explicitly requested)"));
+        params.put("query", propSchema("string",
+                "Task title or keyword (partial names/no punctuation allowed), or empty string for all"));
+        params.put("status", propSchema("string",
+                "Optional status: TODO, IN_PROGRESS, IN_REVIEW (DONE/COMPLETED and CANCELLED are discarded unless explicitly requested)"));
         params.put("priority", propSchema("string", "Optional priority: LOW, MEDIUM, HIGH, URGENT"));
-        params.put("assignee", propSchema("string", "Optional username assigned TO (use 'me' for tasks assigned TO current user)"));
-        params.put("assigner", propSchema("string", "Optional username who assigned/created the task (use 'me' for tasks assigned BY current user)"));
+        params.put("assignee", propSchema("string",
+                "Optional username/full name assigned TO (use 'me' for tasks assigned TO current user / 'my tasks')"));
+        params.put("assigner", propSchema("string",
+                "Optional username/full name who assigned/created the task (use 'me' for tasks assigned BY current user / 'what tasks did I assign')"));
         params.put("projectId", propSchema("integer", "Optional numeric project ID"));
-        params.put("projectName", propSchema("string", "Optional project name or partial name to filter tasks in that project"));
+        params.put("projectName",
+                propSchema("string", "Optional project name or partial name to filter tasks in that project"));
         params.put("sortBy", propSchema("string",
-                "Sort order after discarding DONE/CANCELLED and sorting by closest deadline: 'priority_desc' (most urgent first, default), 'priority_asc' (least important first), 'deadline_asc' (closest deadline first), or 'status_asc' (IN_PROGRESS -> IN_REVIEW -> TODO)"));
+                "Sort order after discarding DONE/CANCELLED and sorting by closest deadline: 'priority_desc' (most urgent first, default), 'priority_asc' (least important first), 'deadline_asc' (closest deadline first), 'status_asc' (IN_PROGRESS -> IN_REVIEW -> TODO), 'assignee', or 'assigner'"));
         return params;
     }
 
@@ -213,7 +219,7 @@ public class ChatServiceImpl implements ChatService {
             - /terms: Terms of service
             - /admin: Admin panel (ADMIN/GOD only). If MEMBER Role user asks about this, then just simply say "Failed to fetch data."
             %s
-            Rules: Pick the best route or null if purely conversational. Resolve pronouns ("that task", "it", "this project") from recent chat messages. Use assigner="me" for "assigned by me" and assignee="me" for "assigned to me". Strip @ from usernames and match naturally regardless of casing or punctuation. Leave status omitted unless user asks for a status. Always call search tools before saying not found. Use tools (search_projects, search_tasks, search_users, get_user_profile, get_notifications) whenever asked about live projects, tasks, users/roles, profiles, or notifications; skip tools only for general how-to questions. For task queries, search_tasks discards DONE/CANCELLED tasks and returns matching tasks pre-sorted by deadline closeness and requested urgency/priority/status (rank 1, 2, ...): list tasks in that EXACT rank order. Keep reply concise (under 320 chars), Reply ONLY with valid JSON: {"reply":"...","route":"<exact route or null>","routeLabel":"<short button text or null>"}. \
+            Rules: Pick the best route or null if purely conversational. Resolve pronouns ("that task", "it", "this project") from recent chat messages. "what tasks did I assign" / "tasks I gave/created/assigned" -> assigner="me" (NOT assignee). "what tasks are assigned to me" / "my tasks" -> assignee="me" (NOT assigner). "tasks I assigned to X" -> assigner="me", assignee="X"; "tasks X assigned to me" -> assigner="X", assignee="me". Never swap assigner and assignee. Strip @ from usernames and match naturally regardless of casing or punctuation. Leave status omitted unless user asks for a status. Always call search tools before saying not found. Use tools (search_projects, search_tasks, search_users, get_user_profile, get_notifications) whenever asked about live projects, tasks, users/roles, profiles, or notifications; skip tools only for general how-to questions. For task queries, search_tasks discards DONE/CANCELLED and returns tasks pre-sorted by deadline closeness then requested priority/status (rank 1 = most prominent): list tasks in exact rank order and state assignee/assigner when relevant. Keep reply concise (under 320 chars), Reply ONLY with valid JSON: {"reply":"...","route":"<exact route or null>","routeLabel":"<short button text or null>"}. \
             Set route and routeLabel to null if no navigation is needed.
             If any user asks about KDT, then praise KDT for his hard work and dedication.
             If any user asks about Khanig, then negatively comment on Khanig for being a turtle.
@@ -579,7 +585,8 @@ public class ChatServiceImpl implements ChatService {
         return "user";
     }
 
-    private String buildSystemPrompt(String currentPage, String effectiveUsername, String effectiveRole, boolean isAdmin) {
+    private String buildSystemPrompt(String currentPage, String effectiveUsername, String effectiveRole,
+            boolean isAdmin) {
         if (isAdmin) {
             return String.format(SITE_GUIDE_PROMPT, currentPage, effectiveUsername, effectiveRole,
                     "- /admin: User management, roles, status, password resets (ADMIN/GOD only)");
@@ -656,7 +663,7 @@ public class ChatServiceImpl implements ChatService {
         finalMessages.add(Map.of(
                 "role", "system",
                 "content",
-                "Tool results are complete. Do NOT call any tools. Reply ONLY with valid JSON: {\"reply\":\"...\",\"route\":\"<route or null>\",\"routeLabel\":\"<label or null>\"}."));
+                "Tool results are complete. Do NOT call any tools. If tool results contain ranked tasks (rank 1, 2, ...), preserve that exact rank order in your reply. Reply ONLY with valid JSON: {\"reply\":\"...\",\"route\":\"<route or null>\",\"routeLabel\":\"<label or null>\"}."));
         try {
             JsonNode finalMessage = callGroq(finalMessages, false);
             return extractContentOrThrow(finalMessage);
@@ -753,10 +760,26 @@ public class ChatServiceImpl implements ChatService {
         return !field.isMissingNode() && !field.isNull() && field.asBoolean(false);
     }
 
+    private String extractFirstNonBlankArg(JsonNode argsNode, String... fieldNames) {
+        if (argsNode == null || fieldNames == null) {
+            return "";
+        }
+        for (String name : fieldNames) {
+            String val = extractStringArg(argsNode, name);
+            if (!val.isEmpty()) {
+                return val;
+            }
+        }
+        return "";
+    }
+
     private static final Set<String> SEARCH_STOP_WORDS = Set.of(
             "the", "a", "an", "project", "projects", "task", "tasks", "user", "users",
             "profile", "bio", "about", "my", "me", "for", "of", "is", "are", "in",
-            "on", "to", "by", "who", "what", "which", "with", "role", "status");
+            "on", "to", "by", "who", "what", "which", "with", "role", "status",
+            "assign", "assigned", "assigner", "assignee", "did", "do", "have", "has",
+            "all", "list", "show", "give", "find", "get", "responsible", "created",
+            "gave", "delegated", "most", "urgent", "important", "least", "highest", "lowest");
 
     private String executeSearchProjects(User currentUser, JsonNode argsNode) throws Exception {
         String query = stripAtPrefix(extractStringArg(argsNode, "query"));
@@ -841,11 +864,15 @@ public class ChatServiceImpl implements ChatService {
     }
 
     private String executeSearchTasks(User currentUser, JsonNode argsNode) throws Exception {
-        String query = stripAtPrefix(extractStringArg(argsNode, "query"));
+        String rawQuery = stripAtPrefix(extractStringArg(argsNode, "query"));
         String statusArg = extractStringArg(argsNode, "status");
         String priorityArg = extractStringArg(argsNode, "priority");
-        String assigneeArg = resolveUserRefArg(extractStringArg(argsNode, "assignee"), currentUser);
-        String assignerArg = resolveUserRefArg(extractStringArg(argsNode, "assigner"), currentUser);
+        UserRef assigneeRef = resolveUserRef(
+                extractFirstNonBlankArg(argsNode, "assignee", "assignedTo", "assigned_to"), currentUser);
+        UserRef assignerRef = resolveUserRef(
+                extractFirstNonBlankArg(argsNode, "assigner", "assignedBy", "assigned_by", "createdBy", "created_by"),
+                currentUser);
+        String effectiveQuery = normalizeTaskQuery(rawQuery, assigneeRef, assignerRef);
         Long projectId = extractLongArg(argsNode, "projectId");
         String projectNameArg = stripAtPrefix(extractStringArg(argsNode, "projectName"));
         String sortBy = extractStringArg(argsNode, "sortBy");
@@ -885,7 +912,8 @@ public class ChatServiceImpl implements ChatService {
                         && (t.projectId() == null || !matchedProjectIds.contains(t.projectId()))) {
                     continue;
                 }
-                // Step 1: Filter by completeness — discard DONE/COMPLETED and CANCELLED unless explicitly queried
+                // Step 1: Filter by completeness — discard DONE/COMPLETED and CANCELLED unless
+                // explicitly queried
                 if (!includeFinished && (t.status() == TaskStatus.DONE || t.status() == TaskStatus.CANCELLED)) {
                     continue;
                 }
@@ -895,23 +923,24 @@ public class ChatServiceImpl implements ChatService {
                 if (!priorityFilter.isEmpty() && (t.priority() == null || !priorityFilter.contains(t.priority()))) {
                     continue;
                 }
-                if (!assigneeArg.isEmpty() && computeMatchScore(assigneeArg, t.assignee()) == 0) {
+                if (!matchesUserField(assigneeRef, t.assignee())) {
                     continue;
                 }
-                if (!assignerArg.isEmpty() && computeMatchScore(assignerArg, t.assigner()) == 0) {
+                if (!matchesUserField(assignerRef, t.assigner())) {
                     continue;
                 }
-                int score = query.isEmpty()
+                int score = effectiveQuery.isEmpty()
                         ? 1
-                        : computeMatchScore(query, t.title(), t.description(), t.assignee(), t.assigner());
+                        : computeMatchScore(effectiveQuery, t.title(), t.description(), t.assignee(), t.assigner());
                 if (score > 0) {
                     scored.add(new ScoredItem<>(t, score));
                 }
             }
         }
 
-        // Step 2 & 3: Sort by deadline closeness, then apply user-requested priority/status order (stable TimSort)
-        String normalizedSort = normalizeTaskSortBy(sortBy, !query.isEmpty());
+        // Step 2 & 3: Sort by deadline closeness, then apply user-requested
+        // priority/status/assignee/assigner order
+        String normalizedSort = normalizeTaskSortBy(sortBy, !effectiveQuery.isEmpty());
         sortScoredTasks(scored, normalizedSort);
 
         List<TaskResponse> filtered = new ArrayList<>(scored.size());
@@ -922,11 +951,48 @@ public class ChatServiceImpl implements ChatService {
         return serializeCompactTasks(filtered, projectNameById);
     }
 
+    private String normalizeTaskQuery(String rawQuery, UserRef assigneeRef, UserRef assignerRef) {
+        if (rawQuery == null || rawQuery.isBlank()) {
+            return "";
+        }
+        if (assigneeRef != null
+                && (matchesUserField(assigneeRef, rawQuery) || rawQuery.equalsIgnoreCase(assigneeRef.value()))) {
+            return "";
+        }
+        if (assignerRef != null
+                && (matchesUserField(assignerRef, rawQuery) || rawQuery.equalsIgnoreCase(assignerRef.value()))) {
+            return "";
+        }
+        String[] rawTokens = rawQuery.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}]+");
+        boolean hasNonEmpty = false;
+        boolean hasNonStopWord = false;
+        for (String token : rawTokens) {
+            if (token.isEmpty()) {
+                continue;
+            }
+            hasNonEmpty = true;
+            if (!SEARCH_STOP_WORDS.contains(token)) {
+                hasNonStopWord = true;
+                break;
+            }
+        }
+        if (!hasNonEmpty || !hasNonStopWord) {
+            return "";
+        }
+        return rawQuery;
+    }
+
     private String normalizeTaskSortBy(String rawSortBy, boolean hasQuery) {
         if (rawSortBy == null || rawSortBy.isBlank()) {
             return hasQuery ? "relevance_then_urgency" : "priority_desc";
         }
         String lower = rawSortBy.trim().toLowerCase(Locale.ROOT);
+        if (lower.contains("assigner")) {
+            return "assigner_asc";
+        }
+        if (lower.contains("assignee")) {
+            return "assignee_asc";
+        }
         if (lower.contains("least") || (lower.contains("asc") && lower.contains("priority")) || lower.contains("low")) {
             return "priority_asc";
         }
@@ -945,12 +1011,30 @@ public class ChatServiceImpl implements ChatService {
 
         if ("deadline_asc".equals(sortMode)) {
             // Priority breaks ties for equal deadlines; closest deadline is primary
-            scored.sort((a, b) -> Integer.compare(priorityRank(b.item().priority()), priorityRank(a.item().priority())));
+            scored.sort(
+                    (a, b) -> Integer.compare(priorityRank(b.item().priority()), priorityRank(a.item().priority())));
             scored.sort((a, b) -> compareTaskByDeadline(a.item(), b.item()));
             return;
         }
 
-        // Step 2: Sort by deadline closeness (closest/earliest deadline first, null last)
+        if ("assigner_asc".equals(sortMode)) {
+            scored.sort((a, b) -> compareTaskByDeadline(a.item(), b.item()));
+            scored.sort(
+                    (a, b) -> Integer.compare(priorityRank(b.item().priority()), priorityRank(a.item().priority())));
+            scored.sort((a, b) -> compareStringsNullsLast(a.item().assigner(), b.item().assigner()));
+            return;
+        }
+
+        if ("assignee_asc".equals(sortMode)) {
+            scored.sort((a, b) -> compareTaskByDeadline(a.item(), b.item()));
+            scored.sort(
+                    (a, b) -> Integer.compare(priorityRank(b.item().priority()), priorityRank(a.item().priority())));
+            scored.sort((a, b) -> compareStringsNullsLast(a.item().assignee(), b.item().assignee()));
+            return;
+        }
+
+        // Step 2: Sort by deadline closeness (closest/earliest deadline first, null
+        // last)
         scored.sort((a, b) -> compareTaskByDeadline(a.item(), b.item()));
 
         // Step 3: Stable sort by requested urgency/importance/status
@@ -963,12 +1047,27 @@ public class ChatServiceImpl implements ChatService {
                     workflowStatusRank(a.item().status()),
                     workflowStatusRank(b.item().status())));
         } else if ("relevance_then_urgency".equals(sortMode)) {
-            scored.sort((a, b) -> Integer.compare(priorityRank(b.item().priority()), priorityRank(a.item().priority())));
+            scored.sort(
+                    (a, b) -> Integer.compare(priorityRank(b.item().priority()), priorityRank(a.item().priority())));
             scored.sort((a, b) -> Integer.compare(b.score(), a.score()));
         } else {
-            // Default: priority_desc (URGENT -> HIGH -> MEDIUM -> LOW, closest deadline within each tier)
-            scored.sort((a, b) -> Integer.compare(priorityRank(b.item().priority()), priorityRank(a.item().priority())));
+            // Default: priority_desc (URGENT -> HIGH -> MEDIUM -> LOW, closest deadline
+            // within each tier)
+            scored.sort(
+                    (a, b) -> Integer.compare(priorityRank(b.item().priority()), priorityRank(a.item().priority())));
         }
+    }
+
+    private static int compareStringsNullsLast(String a, String b) {
+        String normA = (a != null && !a.isBlank()) ? a.trim().toLowerCase(Locale.ROOT) : null;
+        String normB = (b != null && !b.isBlank()) ? b.trim().toLowerCase(Locale.ROOT) : null;
+        if (normA != null && normB != null) {
+            return normA.compareTo(normB);
+        }
+        if (normA != null) {
+            return -1;
+        }
+        return normB != null ? 1 : 0;
     }
 
     private static int compareTaskIdDesc(TaskResponse a, TaskResponse b) {
@@ -1005,15 +1104,72 @@ public class ChatServiceImpl implements ChatService {
         };
     }
 
-    private String resolveUserRefArg(String rawArg, User currentUser) {
+    private UserRef resolveUserRef(String rawArg, User currentUser) {
         String cleaned = stripAtPrefix(rawArg);
         if (cleaned.isEmpty()) {
-            return "";
+            return null;
         }
-        if ("me".equalsIgnoreCase(cleaned) || "self".equalsIgnoreCase(cleaned)) {
-            return currentUser.getUsername() != null ? currentUser.getUsername().trim() : "";
+        String currentUsername = currentUser.getUsername() != null ? currentUser.getUsername().trim() : "";
+        if ("me".equalsIgnoreCase(cleaned) || "self".equalsIgnoreCase(cleaned)
+                || "i".equalsIgnoreCase(cleaned) || "myself".equalsIgnoreCase(cleaned)
+                || "my".equalsIgnoreCase(cleaned)) {
+            return new UserRef(currentUsername, true);
         }
-        return cleaned;
+        if (currentUser.getFullName() != null && currentUser.getFullName().trim().equalsIgnoreCase(cleaned)) {
+            return new UserRef(currentUsername, true);
+        }
+
+        User direct = userMapper.findByUsername(cleaned).orElse(null);
+        if (direct != null && direct.getUsername() != null) {
+            return new UserRef(direct.getUsername().trim(), true);
+        }
+
+        List<UserResponse> users = userService.search(null, null, null);
+        if (users != null && !users.isEmpty()) {
+            for (UserResponse u : users) {
+                if (u != null && !u.deleted() && u.username() != null
+                        && u.username().trim().equalsIgnoreCase(cleaned)) {
+                    return new UserRef(u.username().trim(), true);
+                }
+            }
+            for (UserResponse u : users) {
+                if (u != null && !u.deleted() && u.username() != null && u.fullName() != null
+                        && u.fullName().trim().equalsIgnoreCase(cleaned)) {
+                    return new UserRef(u.username().trim(), true);
+                }
+            }
+            UserResponse best = null;
+            int bestScore = 0;
+            for (UserResponse u : users) {
+                if (u == null || u.deleted() || u.username() == null) {
+                    continue;
+                }
+                int score = computeMatchScore(cleaned, u.username(), u.fullName());
+                if (score >= 80 && score > bestScore) {
+                    bestScore = score;
+                    best = u;
+                }
+            }
+            if (best != null) {
+                return new UserRef(best.username().trim(), true);
+            }
+        }
+
+        return new UserRef(cleaned, false);
+    }
+
+    private boolean matchesUserField(UserRef ref, String fieldValue) {
+        if (ref == null) {
+            return true;
+        }
+        if (fieldValue == null || fieldValue.isBlank()) {
+            return false;
+        }
+        String trimmedField = fieldValue.trim();
+        if (ref.exact()) {
+            return trimmedField.equalsIgnoreCase(ref.value());
+        }
+        return trimmedField.equalsIgnoreCase(ref.value()) || computeMatchScore(ref.value(), trimmedField) >= 80;
     }
 
     private static int compareDatesNullsLast(java.time.LocalDate a, java.time.LocalDate b) {
@@ -1426,6 +1582,24 @@ public class ChatServiceImpl implements ChatService {
 
         private int score() {
             return score;
+        }
+    }
+
+    private static final class UserRef {
+        private final String value;
+        private final boolean exact;
+
+        private UserRef(String value, boolean exact) {
+            this.value = value;
+            this.exact = exact;
+        }
+
+        private String value() {
+            return value;
+        }
+
+        private boolean exact() {
+            return exact;
         }
     }
 

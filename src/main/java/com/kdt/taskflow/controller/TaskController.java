@@ -5,23 +5,31 @@ import com.kdt.taskflow.domain.TaskStatus;
 import com.kdt.taskflow.dto.TaskRequest;
 import com.kdt.taskflow.dto.TaskResponse;
 import com.kdt.taskflow.service.TaskService;
+import com.kdt.taskflow.service.TaskSseService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import org.springframework.web.util.UriComponentsBuilder;
 
 import java.net.URI;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api")
 public class TaskController {
 
     private final TaskService taskService;
+    private final TaskSseService taskSseService;
 
-    public TaskController(TaskService taskService) {
+    public TaskController(TaskService taskService, TaskSseService taskSseService) {
         this.taskService = taskService;
+        this.taskSseService = taskSseService;
     }
 
     /**
@@ -100,5 +108,35 @@ public class TaskController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void delete(@PathVariable Long id) {
         taskService.delete(id);
+    }
+
+    /**
+     * GET /api/tasks/stream or /api/projects/{projectId}/tasks/stream
+     * Server-Sent Events (SSE) stream for real-time project task updates.
+     */
+    @GetMapping(value = "/tasks/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter streamByQuery(
+            @RequestParam(required = false) Long projectId,
+            @AuthenticationPrincipal String currentUsername) {
+        return taskSseService.subscribe(projectId, currentUsername);
+    }
+
+    @GetMapping(value = "/projects/{projectId}/tasks/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter streamByProjectPath(
+            @PathVariable Long projectId,
+            @AuthenticationPrincipal String currentUsername) {
+        return taskSseService.subscribe(projectId, currentUsername);
+    }
+
+    /**
+     * GET /api/tasks/stream/status
+     * Returns real-time health and active subscriber count for the task SSE stream.
+     */
+    @GetMapping("/tasks/stream/status")
+    public ResponseEntity<Map<String, Object>> streamStatus() {
+        Map<String, Object> status = new HashMap<>();
+        status.put("activeSubscribers", taskSseService.getActiveSubscriberCount());
+        status.put("status", "UP");
+        return ResponseEntity.ok(status);
     }
 }
