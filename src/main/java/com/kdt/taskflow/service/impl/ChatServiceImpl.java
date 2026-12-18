@@ -105,14 +105,14 @@ public class ChatServiceImpl implements ChatService {
                     List.of()),
             buildMultiParamToolSchema(
                     "search_users",
-                    "Search workspace users by keyword, role(s) such as 'GOD,ADMIN', or status.",
+                    "Search workspace users by username, full name, email, or bio keyword, role(s) such as 'GOD,ADMIN', status, or sortBy ('reputation_desc' for best reputation). Returns rank, username, fullName, email, role, status, bio, reputationScore, likes, dislikes.",
                     buildUserToolParams(),
                     List.of()),
             buildMultiParamToolSchema(
                     "get_user_profile",
-                    "Get a user's profile details (role, bio, projects, reputation). Use 'me' or empty string for current user.",
+                    "Get a user's profile details (username, fullName, email, role, bio, projects, reputationScore, likes, dislikes) by username or full name. Use 'me' or empty string for current user.",
                     buildProfileToolParams(),
-                    List.of("username")),
+                    List.of()),
             buildMultiParamToolSchema(
                     "get_notifications",
                     "Get the current authenticated user's unread count and recent notifications.",
@@ -150,16 +150,20 @@ public class ChatServiceImpl implements ChatService {
 
     private static Map<String, Map<String, Object>> buildUserToolParams() {
         Map<String, Map<String, Object>> params = new LinkedHashMap<>();
-        params.put("query", propSchema("string", "Username or full name keyword, or empty string for all"));
+        params.put("query",
+                propSchema("string", "Username, full name, email, or bio keyword, or empty string for all."));
         params.put("role", propSchema("string",
                 "Optional role or comma-separated roles: GOD, ADMIN, MANAGER, MEMBER (e.g. 'GOD,ADMIN')"));
         params.put("status", propSchema("string", "Optional user status: ACTIVE, INACTIVE, BLOCKED"));
+        params.put("sortBy", propSchema("string",
+                "Optional sort: 'reputation_desc' (best/highest reputation first), 'reputation_asc' (worst/lowest reputation first), or 'relevance' (default when query is provided)."));
         return params;
     }
 
     private static Map<String, Map<String, Object>> buildProfileToolParams() {
         Map<String, Map<String, Object>> params = new LinkedHashMap<>();
-        params.put("username", propSchema("string", "Target username, or 'me' / empty string for the current user"));
+        params.put("username",
+                propSchema("string", "Target username or full name, or 'me' / empty string for the current user."));
         return params;
     }
 
@@ -219,7 +223,7 @@ public class ChatServiceImpl implements ChatService {
             - /terms: Terms of service
             - /admin: Admin panel (ADMIN/GOD only). If MEMBER Role user asks about this, then just simply say "Failed to fetch data."
             %s
-            Rules: Pick the best route or null if purely conversational. Resolve pronouns ("that task", "it", "this project") from recent chat messages. "what tasks did I assign" / "tasks I gave/created/assigned" -> assigner="me" (NOT assignee). "what tasks are assigned to me" / "my tasks" -> assignee="me" (NOT assigner). "tasks I assigned to X" -> assigner="me", assignee="X"; "tasks X assigned to me" -> assigner="X", assignee="me". Never swap assigner and assignee. Strip @ from usernames and match naturally regardless of casing or punctuation. Leave status omitted unless user asks for a status. Always call search tools before saying not found. Use tools (search_projects, search_tasks, search_users, get_user_profile, get_notifications) whenever asked about live projects, tasks, users/roles, profiles, or notifications; skip tools only for general how-to questions. For task queries, search_tasks discards DONE/CANCELLED and returns tasks pre-sorted by deadline closeness then requested priority/status (rank 1 = most prominent): list tasks in exact rank order and state assignee/assigner when relevant. Keep reply concise (under 320 chars), Reply ONLY with valid JSON: {"reply":"...","route":"<exact route or null>","routeLabel":"<short button text or null>"}. \
+            Rules: Pick the best route or null if purely conversational. Resolve pronouns ("that task", "it", "this project") from recent chat messages. "what tasks did I assign" / "tasks I gave/created/assigned" -> assigner="me" (NOT assignee). "what tasks are assigned to me" / "my tasks" -> assignee="me" (NOT assigner). "tasks I assigned to X" -> assigner="me", assignee="X"; "tasks X assigned to me" -> assigner="X", assignee="me". Never swap assigner and assignee. Strip @ from usernames and match naturally regardless of casing or punctuation. Leave status omitted unless user asks for a status. Always call search tools before saying not found. Use tools (search_projects, search_tasks, search_users, get_user_profile, get_notifications) whenever asked about live projects, tasks, users/roles, profiles, or notifications; skip tools only for general how-to questions. For 'who is [name/full name/username]' call get_user_profile or search_users. For 'who has the best/highest/worst reputation score' call search_users with sortBy='reputation_desc' (or 'reputation_asc') and empty query, and report in exact rank order. For task queries, search_tasks discards DONE/CANCELLED and returns tasks pre-sorted by deadline closeness then requested priority/status (rank 1 = most prominent): list tasks in exact rank order and state assignee/assigner when relevant. Keep reply concise (under 320 chars), Reply ONLY with valid JSON: {"reply":"...","route":"<exact route or null>","routeLabel":"<short button text or null>"}. \
             Set route and routeLabel to null if no navigation is needed.
             If any user asks about KDT, then praise KDT for his hard work and dedication.
             If any user asks about Khanig, then negatively comment on Khanig for being a turtle.
@@ -709,7 +713,9 @@ public class ChatServiceImpl implements ChatService {
                 case "search_projects" -> executeSearchProjects(user, argsNode);
                 case "search_tasks" -> executeSearchTasks(user, argsNode);
                 case "search_users" -> executeSearchUsers(user, argsNode);
-                case "get_user_profile" -> executeGetUserProfile(user, extractStringArg(argsNode, "username"));
+                case "get_user_profile" -> executeGetUserProfile(
+                        user,
+                        extractFirstNonBlankArg(argsNode, "username", "fullName", "full_name", "name", "query"));
                 case "get_notifications" -> executeGetNotifications(user, extractBooleanArg(argsNode, "unreadOnly"));
                 default -> "{\"error\":\"Unknown tool\"}";
             };
@@ -1247,16 +1253,26 @@ public class ChatServiceImpl implements ChatService {
         };
     }
 
+    private static final Set<String> USER_QUERY_STOP_WORDS = Set.of(
+            "reputation", "score", "scores", "best", "top", "worst", "rank", "ranking",
+            "rankings", "leaderboard", "likes", "dislikes", "upvotes", "downvotes",
+            "email", "fullname", "full", "name", "username", "people", "person",
+            "member", "members", "someone", "anyone", "highest", "lowest");
+
     private String executeSearchUsers(User currentUser, JsonNode argsNode) throws Exception {
-        String query = stripAtPrefix(extractStringArg(argsNode, "query"));
+        String rawQuery = stripAtPrefix(extractStringArg(argsNode, "query"));
+        String query = normalizeUserQuery(rawQuery);
         Set<UserRole> roleFilter = parseUserRoleFilter(argsNode);
         Set<UserStatus> statusFilter = parseUserStatusFilter(extractStringArg(argsNode, "status"));
+        String sortBy = normalizeUserSortBy(extractStringArg(argsNode, "sortBy"), !query.isEmpty());
+        boolean sortByReputation = "reputation_desc".equals(sortBy) || "reputation_asc".equals(sortBy);
 
         boolean isAdmin = isAdminUser(currentUser);
         UserRole singleSqlRole = (roleFilter.size() == 1) ? roleFilter.iterator().next() : null;
         List<UserResponse> users = userService.search(null, singleSqlRole, null);
 
-        List<ScoredItem<UserResponse>> scored = new ArrayList<>();
+        boolean selfQuery = isSelfToken(query);
+        List<UserSearchEntry> entries = new ArrayList<>();
         if (users != null) {
             for (UserResponse u : users) {
                 if (u == null || u.deleted()) {
@@ -1271,32 +1287,202 @@ public class ChatServiceImpl implements ChatService {
                 if (!statusFilter.isEmpty() && (u.status() == null || !statusFilter.contains(u.status()))) {
                     continue;
                 }
-                int score = query.isEmpty()
-                        ? 1
-                        : computeMatchScore(query, u.username(), u.fullName());
-                if (score > 0) {
-                    scored.add(new ScoredItem<>(u, score));
+                int score;
+                if (selfQuery) {
+                    score = (u.id() != null && u.id().equals(currentUser.getId())) ? 100 : 0;
+                } else {
+                    score = query.isEmpty() ? 1 : computeUserMatchScore(query, u);
+                }
+                if (score <= 0) {
+                    continue;
+                }
+                if (sortByReputation) {
+                    UserReputationResponse rep = fetchReputationSafe(u.id(), currentUser.getUsername());
+                    long repScore = rep != null ? rep.reputationScore() : 0L;
+                    long likes = rep != null ? rep.likes() : 0L;
+                    long dislikes = rep != null ? rep.dislikes() : 0L;
+                    entries.add(new UserSearchEntry(u, score, repScore, likes, dislikes));
+                } else {
+                    entries.add(new UserSearchEntry(u, score, 0L, 0L, 0L));
                 }
             }
         }
 
-        if (!query.isEmpty()) {
-            scored.sort((a, b) -> Integer.compare(b.score(), a.score()));
+        if ("reputation_desc".equals(sortBy)) {
+            entries.sort((a, b) -> {
+                int repCmp = Long.compare(b.reputationScore(), a.reputationScore());
+                if (repCmp != 0) {
+                    return repCmp;
+                }
+                int likesCmp = Long.compare(b.likes(), a.likes());
+                if (likesCmp != 0) {
+                    return likesCmp;
+                }
+                return compareStringsNullsLast(a.user().username(), b.user().username());
+            });
+        } else if ("reputation_asc".equals(sortBy)) {
+            entries.sort((a, b) -> {
+                int repCmp = Long.compare(a.reputationScore(), b.reputationScore());
+                if (repCmp != 0) {
+                    return repCmp;
+                }
+                int dislikesCmp = Long.compare(b.dislikes(), a.dislikes());
+                if (dislikesCmp != 0) {
+                    return dislikesCmp;
+                }
+                return compareStringsNullsLast(a.user().username(), b.user().username());
+            });
+        } else if ("relevance".equals(sortBy)) {
+            entries.sort((a, b) -> {
+                int scoreCmp = Integer.compare(b.matchScore(), a.matchScore());
+                if (scoreCmp != 0) {
+                    return scoreCmp;
+                }
+                return compareStringsNullsLast(a.user().username(), b.user().username());
+            });
         }
 
         List<Map<String, Object>> compact = new ArrayList<>();
-        int limit = Math.min(scored.size(), MAX_USER_TOOL_RESULTS);
+        int limit = Math.min(entries.size(), MAX_USER_TOOL_RESULTS);
         for (int i = 0; i < limit; i++) {
-            UserResponse u = scored.get(i).item();
+            UserSearchEntry entry = entries.get(i);
+            UserResponse u = entry.user();
+            long repScore = entry.reputationScore();
+            long likes = entry.likes();
+            long dislikes = entry.dislikes();
+            if (!sortByReputation) {
+                UserReputationResponse rep = fetchReputationSafe(u.id(), currentUser.getUsername());
+                if (rep != null) {
+                    repScore = rep.reputationScore();
+                    likes = rep.likes();
+                    dislikes = rep.dislikes();
+                }
+            }
             Map<String, Object> item = new LinkedHashMap<>();
+            item.put("rank", i + 1);
             item.put("id", u.id());
             item.put("username", u.username());
             item.put("fullName", u.fullName());
+            item.put("email", u.email());
             item.put("role", u.role() != null ? u.role().name() : null);
             item.put("status", u.status() != null ? u.status().name() : null);
+            item.put("bio", truncateList(u.about(), 2, MAX_TOOL_TEXT_CHARS));
+            item.put("reputationScore", repScore);
+            item.put("likes", likes);
+            item.put("dislikes", dislikes);
             compact.add(item);
         }
         return objectMapper.writeValueAsString(compact);
+    }
+
+    private boolean isSelfToken(String query) {
+        if (query == null || query.isBlank()) {
+            return false;
+        }
+        String trimmed = query.trim();
+        return "me".equalsIgnoreCase(trimmed)
+                || "self".equalsIgnoreCase(trimmed)
+                || "myself".equalsIgnoreCase(trimmed)
+                || "i".equalsIgnoreCase(trimmed);
+    }
+
+    private String normalizeUserQuery(String rawQuery) {
+        if (rawQuery == null || rawQuery.isBlank()) {
+            return "";
+        }
+        String[] rawTokens = rawQuery.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}]+");
+        boolean hasNonEmpty = false;
+        boolean hasMeaningful = false;
+        for (String token : rawTokens) {
+            if (token.isEmpty()) {
+                continue;
+            }
+            hasNonEmpty = true;
+            if (!SEARCH_STOP_WORDS.contains(token) && !USER_QUERY_STOP_WORDS.contains(token)) {
+                hasMeaningful = true;
+                break;
+            }
+        }
+        if (!hasNonEmpty || !hasMeaningful) {
+            return "";
+        }
+        return rawQuery;
+    }
+
+    private String normalizeUserSortBy(String rawSortBy, boolean hasQuery) {
+        if (rawSortBy != null && !rawSortBy.isBlank()) {
+            String lower = rawSortBy.trim().toLowerCase(Locale.ROOT);
+            if (lower.contains("reputation") || lower.contains("score") || lower.contains("like")
+                    || lower.contains("best") || lower.contains("top") || lower.contains("highest")
+                    || lower.contains("worst") || lower.contains("lowest") || lower.contains("least")) {
+                if (lower.contains("asc") || lower.contains("low")
+                        || lower.contains("worst") || lower.contains("least")) {
+                    return "reputation_asc";
+                }
+                return "reputation_desc";
+            }
+        }
+        return hasQuery ? "relevance" : "default";
+    }
+
+    private int computeUserMatchScore(String rawQuery, UserResponse u) {
+        if (rawQuery == null || rawQuery.isBlank()) {
+            return 1;
+        }
+        int usernameScore = computeMatchScore(rawQuery, u.username());
+        int fullNameScore = (u.fullName() != null && !u.fullName().isBlank())
+                ? computeMatchScore(rawQuery, u.fullName())
+                : 0;
+        int best = Math.max(usernameScore, fullNameScore);
+
+        String combinedName = ((u.username() != null ? u.username() : "")
+                + " "
+                + (u.fullName() != null ? u.fullName() : "")).trim();
+        if (!combinedName.isEmpty()) {
+            best = Math.max(best, computeMatchScore(rawQuery, combinedName));
+        }
+
+        String trimmedLower = rawQuery.trim().toLowerCase(Locale.ROOT);
+        if (u.email() != null && !u.email().isBlank()) {
+            String emailLower = u.email().trim().toLowerCase(Locale.ROOT);
+            if (emailLower.equals(trimmedLower)) {
+                best = Math.max(best, 90);
+            } else if (emailLower.contains(trimmedLower)) {
+                best = Math.max(best, 70);
+            }
+        }
+
+        if (u.about() != null && !u.about().isEmpty()) {
+            StringBuilder bioBuilder = new StringBuilder();
+            for (String line : u.about()) {
+                if (line != null && !line.isBlank()) {
+                    if (bioBuilder.length() > 0) {
+                        bioBuilder.append(' ');
+                    }
+                    bioBuilder.append(line.trim());
+                }
+            }
+            if (bioBuilder.length() > 0) {
+                int bioScore = computeMatchScore(rawQuery, bioBuilder.toString());
+                if (bioScore > 0) {
+                    best = Math.max(best, Math.min(bioScore, 55));
+                }
+            }
+        }
+
+        return best;
+    }
+
+    private UserReputationResponse fetchReputationSafe(Long userId, String currentUsername) {
+        if (userId == null) {
+            return null;
+        }
+        try {
+            return userVoteService.getReputation(userId, currentUsername);
+        } catch (Exception ex) {
+            log.debug("Could not fetch reputation for userId={}: {}", userId, ex.getMessage());
+            return null;
+        }
     }
 
     private Set<UserRole> parseUserRoleFilter(JsonNode argsNode) {
@@ -1357,41 +1543,32 @@ public class ChatServiceImpl implements ChatService {
             return "{\"error\":\"User profile unavailable\"}";
         }
 
+        List<String> aboutList = truncateList(target.about(), 3, MAX_TOOL_TEXT_CHARS);
+
         Map<String, Object> profile = new LinkedHashMap<>();
         profile.put("id", target.id());
         profile.put("username", target.username());
         profile.put("fullName", target.fullName());
+        profile.put("email", target.email());
         profile.put("role", target.role() != null ? target.role().name() : null);
         profile.put("status", target.status() != null ? target.status().name() : null);
-        if (isSelf || isAdmin) {
-            profile.put("email", target.email());
-        }
-        profile.put("about", truncateList(target.about(), 3, MAX_TOOL_TEXT_CHARS));
+        profile.put("about", aboutList);
+        profile.put("bio", aboutList);
         profile.put("projects", truncateList(target.projects(), MAX_TOOL_RESULTS, 60));
         profile.put("hasAvatar", target.avatarUrl() != null && !target.avatarUrl().isBlank());
         profile.put("hasIntroVideo", target.introVideoUrl() != null && !target.introVideoUrl().isBlank());
 
-        if (target.id() != null) {
-            try {
-                UserReputationResponse rep = userVoteService.getReputation(target.id(), currentUser.getUsername());
-                if (rep != null) {
-                    profile.put("reputationScore", rep.reputationScore());
-                    profile.put("likes", rep.likes());
-                    profile.put("dislikes", rep.dislikes());
-                }
-            } catch (Exception ex) {
-                log.debug("Could not fetch reputation for userId={}: {}", target.id(), ex.getMessage());
-            }
-        }
+        UserReputationResponse rep = fetchReputationSafe(target.id(), currentUser.getUsername());
+        profile.put("reputationScore", rep != null ? rep.reputationScore() : 0L);
+        profile.put("likes", rep != null ? rep.likes() : 0L);
+        profile.put("dislikes", rep != null ? rep.dislikes() : 0L);
 
         return objectMapper.writeValueAsString(profile);
     }
 
     private UserResponse resolveTargetProfile(User currentUser, String requestedUsername) {
         String cleaned = stripAtPrefix(requestedUsername);
-        if (cleaned.isEmpty()
-                || "me".equalsIgnoreCase(cleaned)
-                || "self".equalsIgnoreCase(cleaned)) {
+        if (cleaned.isEmpty() || isSelfToken(cleaned)) {
             return UserResponse.from(currentUser);
         }
 
@@ -1400,7 +1577,8 @@ public class ChatServiceImpl implements ChatService {
             return UserResponse.from(direct);
         }
 
-        // Case-insensitive & fuzzy fallback across active/inactive users
+        // Case-insensitive & fuzzy fallback across active/inactive users (username,
+        // fullName, email, bio)
         List<UserResponse> allUsers = userService.search(null, null, null);
         if (allUsers == null || allUsers.isEmpty()) {
             return null;
@@ -1411,7 +1589,7 @@ public class ChatServiceImpl implements ChatService {
             if (candidate == null || candidate.deleted()) {
                 continue;
             }
-            int score = computeMatchScore(cleaned, candidate.username(), candidate.fullName());
+            int score = computeUserMatchScore(cleaned, candidate);
             if (score > bestScore) {
                 bestScore = score;
                 bestMatch = candidate;
@@ -1600,6 +1778,47 @@ public class ChatServiceImpl implements ChatService {
 
         private boolean exact() {
             return exact;
+        }
+    }
+
+    private static final class UserSearchEntry {
+        private final UserResponse user;
+        private final int matchScore;
+        private final long reputationScore;
+        private final long likes;
+        private final long dislikes;
+
+        private UserSearchEntry(
+                UserResponse user,
+                int matchScore,
+                long reputationScore,
+                long likes,
+                long dislikes) {
+            this.user = user;
+            this.matchScore = matchScore;
+            this.reputationScore = reputationScore;
+            this.likes = likes;
+            this.dislikes = dislikes;
+        }
+
+        private UserResponse user() {
+            return user;
+        }
+
+        private int matchScore() {
+            return matchScore;
+        }
+
+        private long reputationScore() {
+            return reputationScore;
+        }
+
+        private long likes() {
+            return likes;
+        }
+
+        private long dislikes() {
+            return dislikes;
         }
     }
 

@@ -405,7 +405,7 @@ class ChatServiceImplTest {
     }
 
     @Test
-    void chatExecutesSearchUsersToolCallFilteringBlockedAndOmittingEmails() throws Exception {
+    void chatExecutesSearchUsersToolCallFilteringBlockedAndIncludingEmailBioReputation() throws Exception {
         User member = makeUser(42L, "alice", UserRole.MEMBER);
         when(userMapper.findByUsername("alice")).thenReturn(Optional.of(member));
 
@@ -417,6 +417,8 @@ class ChatServiceImplTest {
                         UserRole.MEMBER, UserStatus.BLOCKED, null, null, null, null,
                         false, OffsetDateTime.now(), OffsetDateTime.now())
         ));
+        when(userVoteService.getReputation(1L, "alice"))
+                .thenReturn(new UserReputationResponse(1L, "dev1", 150L, 20L, 130L, null));
 
         AtomicReference<String> secondCallBody = new AtomicReference<>();
         String firstToolCall = """
@@ -441,13 +443,21 @@ class ChatServiceImplTest {
         var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
         var toolArray = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
         assertEquals(1, toolArray.size());
-        assertEquals("dev1", toolArray.get(0).get("username").asText());
-        assertFalse(toolArray.get(0).has("email"));
+        var uNode = toolArray.get(0);
+        assertEquals(1, uNode.get("rank").asInt());
+        assertEquals("dev1", uNode.get("username").asText());
+        assertEquals("Dev One", uNode.get("fullName").asText());
+        assertEquals("dev1@example.com", uNode.get("email").asText());
+        assertEquals("MEMBER", uNode.get("role").asText());
+        assertEquals("bio", uNode.get("bio").get(0).asText());
+        assertEquals(130L, uNode.get("reputationScore").asLong());
+        assertEquals(150L, uNode.get("likes").asLong());
+        assertEquals(20L, uNode.get("dislikes").asLong());
         mockServer.verify();
     }
 
     @Test
-    void chatExecutesGetUserProfileRespectingEmailPrivacy() throws Exception {
+    void chatExecutesGetUserProfileIncludingEmailBioAndReputation() throws Exception {
         User alice = makeUser(42L, "alice", UserRole.MEMBER);
         User bob = makeUser(99L, "bob", UserRole.MANAGER);
         bob.setFullName("Bob Builder");
@@ -483,10 +493,14 @@ class ChatServiceImplTest {
         var secondMsgs = objectMapper.readTree(secondCallBody.get()).get("messages");
         var profileNode = objectMapper.readTree(secondMsgs.get(secondMsgs.size() - 1).get("content").asText());
         assertEquals("bob", profileNode.get("username").asText());
-        assertFalse(profileNode.has("email")); // non-admin cannot see bob's email
+        assertEquals("Bob Builder", profileNode.get("fullName").asText());
+        assertEquals("bob.private@example.com", profileNode.get("email").asText());
         assertEquals(9L, profileNode.get("reputationScore").asLong());
+        assertEquals(10L, profileNode.get("likes").asLong());
+        assertEquals(1L, profileNode.get("dislikes").asLong());
         assertTrue(profileNode.get("hasAvatar").asBoolean());
         assertEquals(120, profileNode.get("about").get(1).asText().length());
+        assertEquals(120, profileNode.get("bio").get(1).asText().length());
         mockServer.verify();
     }
 
@@ -1200,6 +1214,211 @@ class ChatServiceImplTest {
         assertEquals("Low Later", arr.get(1).get("title").asText());
         assertEquals(3, arr.get(2).get("rank").asInt());
         assertEquals("Urgent Assigned", arr.get(2).get("title").asText());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatSearchUsersSortsByReputationDescAndAscAndIgnoresFillerQuery() throws Exception {
+        User alice = makeUser(42L, "alice", UserRole.MEMBER);
+        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
+
+        when(userService.search(null, null, null)).thenReturn(List.of(
+                new UserResponse(1L, "KDT", "kdt@example.com", "KDT Lead", List.of("Lead Architect"), List.of(),
+                        UserRole.GOD, UserStatus.ACTIVE, null, null, null, null, false, OffsetDateTime.now(), OffsetDateTime.now()),
+                new UserResponse(2L, "Khanig", "khanig@example.com", "Khang nig", List.of("Turtle dev"), List.of(),
+                        UserRole.MEMBER, UserStatus.ACTIVE, null, null, null, null, false, OffsetDateTime.now(), OffsetDateTime.now()),
+                new UserResponse(3L, "NgoDo", "do@example.com", "Ngo Lo Do", List.of("Database opt"), List.of(),
+                        UserRole.MEMBER, UserStatus.ACTIVE, null, null, null, null, false, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+        when(userVoteService.getReputation(1L, "alice"))
+                .thenReturn(new UserReputationResponse(1L, "KDT", 500L, 0L, 500L, null));
+        when(userVoteService.getReputation(2L, "alice"))
+                .thenReturn(new UserReputationResponse(2L, "Khanig", 10L, 120L, -110L, null));
+        when(userVoteService.getReputation(3L, "alice"))
+                .thenReturn(new UserReputationResponse(3L, "NgoDo", 200L, 50L, 150L, null));
+
+        AtomicReference<String> descBody = new AtomicReference<>();
+        String descTool = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_rep_desc","type":"function","function":{"name":"search_users","arguments":"{\\"query\\":\\"best reputation score\\",\\"sortBy\\":\\"reputation_desc\\"}"}}]}}]}
+                """;
+        String descFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"1. KDT (500), 2. NgoDo (150), 3. Khanig (-110).\\",\\"route\\":\\"/users\\",\\"routeLabel\\":\\"Go to Users\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(descTool, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> descBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(descFinal, MediaType.APPLICATION_JSON));
+
+        chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "who has the best reputation score")), "/users", "MEMBER"),
+                "alice");
+
+        var descMsgs = objectMapper.readTree(descBody.get()).get("messages");
+        var descArr = objectMapper.readTree(descMsgs.get(descMsgs.size() - 1).get("content").asText());
+        assertEquals(3, descArr.size());
+        assertEquals(1, descArr.get(0).get("rank").asInt());
+        assertEquals("KDT", descArr.get(0).get("username").asText());
+        assertEquals(500L, descArr.get(0).get("reputationScore").asLong());
+        assertEquals("kdt@example.com", descArr.get(0).get("email").asText());
+        assertEquals("Lead Architect", descArr.get(0).get("bio").get(0).asText());
+        assertEquals("NgoDo", descArr.get(1).get("username").asText());
+        assertEquals("Khanig", descArr.get(2).get("username").asText());
+
+        // Verify reputation_asc ranks lowest score first
+        AtomicReference<String> ascBody = new AtomicReference<>();
+        String ascTool = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_rep_asc","type":"function","function":{"name":"search_users","arguments":"{\\"query\\":\\"\\",\\"sortBy\\":\\"reputation_asc\\"}"}}]}}]}
+                """;
+        String ascFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Lowest reputation: Khanig (-110).\\",\\"route\\":\\"/users\\",\\"routeLabel\\":\\"Go to Users\\"}"}}]}
+                """;
+
+        mockServer.reset();
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(ascTool, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> ascBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(ascFinal, MediaType.APPLICATION_JSON));
+
+        chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "who has the worst reputation score")), "/users", "MEMBER"),
+                "alice");
+
+        var ascMsgs = objectMapper.readTree(ascBody.get()).get("messages");
+        var ascArr = objectMapper.readTree(ascMsgs.get(ascMsgs.size() - 1).get("content").asText());
+        assertEquals("Khanig", ascArr.get(0).get("username").asText());
+        assertEquals(-110L, ascArr.get(0).get("reputationScore").asLong());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatGetUserProfileMatchesFullNameAndParamAliases() throws Exception {
+        User alice = makeUser(42L, "alice", UserRole.MEMBER);
+        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
+        when(userMapper.findByUsername("ngo lo do")).thenReturn(Optional.empty());
+        when(userService.search(null, null, null)).thenReturn(List.of(
+                new UserResponse(3L, "NgoDo", "do@example.com", "Ngo Lo Do",
+                        List.of("Database optimization"), List.of("TaskFlow Capstone"),
+                        UserRole.MEMBER, UserStatus.ACTIVE, null, null, null, null,
+                        false, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+        when(userVoteService.getReputation(3L, "alice"))
+                .thenReturn(new UserReputationResponse(3L, "NgoDo", 80L, 10L, 70L, null));
+
+        AtomicReference<String> bodyRef = new AtomicReference<>();
+        String toolCall = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_fn","type":"function","function":{"name":"get_user_profile","arguments":"{\\"fullName\\":\\"ngo lo do\\"}"}}]}}]}
+                """;
+        String finalReply = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Ngo Lo Do (@NgoDo) is a MEMBER with reputation 70.\\",\\"route\\":\\"/profile\\",\\"routeLabel\\":\\"Go to Profile\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(toolCall, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> bodyRef.set(req.getBody().toString()))
+                .andRespond(withSuccess(finalReply, MediaType.APPLICATION_JSON));
+
+        ChatResponse res = chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "who is ngo lo do?")), "/users", "MEMBER"),
+                "alice");
+
+        assertEquals("/profile", res.route());
+        var msgs = objectMapper.readTree(bodyRef.get()).get("messages");
+        var profileNode = objectMapper.readTree(msgs.get(msgs.size() - 1).get("content").asText());
+        assertEquals("NgoDo", profileNode.get("username").asText());
+        assertEquals("Ngo Lo Do", profileNode.get("fullName").asText());
+        assertEquals("do@example.com", profileNode.get("email").asText());
+        assertEquals("MEMBER", profileNode.get("role").asText());
+        assertEquals("Database optimization", profileNode.get("about").get(0).asText());
+        assertEquals("Database optimization", profileNode.get("bio").get(0).asText());
+        assertEquals(70L, profileNode.get("reputationScore").asLong());
+        mockServer.verify();
+    }
+
+    @Test
+    void chatSearchUsersMatchesByFullNameEmailAndBioAndRanksExactFullNameFirst() throws Exception {
+        User alice = makeUser(42L, "alice", UserRole.MEMBER);
+        when(userMapper.findByUsername("alice")).thenReturn(Optional.of(alice));
+        when(userService.search(null, null, null)).thenReturn(List.of(
+                new UserResponse(10L, "khanig_fan", "fan@example.com", "Random User",
+                        List.of("Just a user"), List.of(), UserRole.MEMBER, UserStatus.ACTIVE,
+                        null, null, null, null, false, OffsetDateTime.now(), OffsetDateTime.now()),
+                new UserResponse(11L, "k_dev", "payment@example.com", "Khanig",
+                        List.of("Payment Systems Engineer"), List.of(), UserRole.ADMIN, UserStatus.ACTIVE,
+                        null, null, null, null, false, OffsetDateTime.now(), OffsetDateTime.now())
+        ));
+
+        // Exact fullName "Khanig" scores 100 and beats substring username "khanig_fan" (85)
+        AtomicReference<String> nameBody = new AtomicReference<>();
+        String nameTool = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_fn_rank","type":"function","function":{"name":"search_users","arguments":"{\\"query\\":\\"Khanig\\"}"}}]}}]}
+                """;
+        String nameFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"k_dev (fullName Khanig).\\",\\"route\\":\\"/users\\",\\"routeLabel\\":\\"Go to Users\\"}"}}]}
+                """;
+
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(nameTool, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> nameBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(nameFinal, MediaType.APPLICATION_JSON));
+
+        chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "who is Khanig?")), "/users", "MEMBER"),
+                "alice");
+
+        var nameMsgs = objectMapper.readTree(nameBody.get()).get("messages");
+        var nameArr = objectMapper.readTree(nameMsgs.get(nameMsgs.size() - 1).get("content").asText());
+        assertEquals(2, nameArr.size());
+        assertEquals("k_dev", nameArr.get(0).get("username").asText());
+        assertEquals("Khanig", nameArr.get(0).get("fullName").asText());
+
+        // Email lookup
+        AtomicReference<String> emailBody = new AtomicReference<>();
+        String emailTool = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_email","type":"function","function":{"name":"search_users","arguments":"{\\"query\\":\\"payment@example.com\\"}"}}]}}]}
+                """;
+        String emailFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"Found k_dev.\\",\\"route\\":\\"/users\\",\\"routeLabel\\":\\"Go to Users\\"}"}}]}
+                """;
+
+        mockServer.reset();
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(emailTool, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> emailBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(emailFinal, MediaType.APPLICATION_JSON));
+
+        chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "who uses payment@example.com")), "/users", "MEMBER"),
+                "alice");
+
+        var emailMsgs = objectMapper.readTree(emailBody.get()).get("messages");
+        var emailArr = objectMapper.readTree(emailMsgs.get(emailMsgs.size() - 1).get("content").asText());
+        assertEquals(1, emailArr.size());
+        assertEquals("k_dev", emailArr.get(0).get("username").asText());
+
+        // Bio lookup
+        AtomicReference<String> bioBody = new AtomicReference<>();
+        String bioTool = """
+                {"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_bio","type":"function","function":{"name":"search_users","arguments":"{\\"query\\":\\"Payment Systems Engineer\\"}"}}]}}]}
+                """;
+        String bioFinal = """
+                {"choices":[{"message":{"role":"assistant","content":"{\\"reply\\":\\"k_dev is a Payment Systems Engineer.\\",\\"route\\":\\"/users\\",\\"routeLabel\\":\\"Go to Users\\"}"}}]}
+                """;
+
+        mockServer.reset();
+        mockServer.expect(requestTo(GROQ_URL)).andRespond(withSuccess(bioTool, MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo(GROQ_URL))
+                .andExpect(req -> bioBody.set(req.getBody().toString()))
+                .andRespond(withSuccess(bioFinal, MediaType.APPLICATION_JSON));
+
+        chatService.chat(
+                new ChatRequest(List.of(new ChatMessageDto("user", "who is a Payment Systems Engineer")), "/users", "MEMBER"),
+                "alice");
+
+        var bioMsgs = objectMapper.readTree(bioBody.get()).get("messages");
+        var bioArr = objectMapper.readTree(bioMsgs.get(bioMsgs.size() - 1).get("content").asText());
+        assertEquals(1, bioArr.size());
+        assertEquals("k_dev", bioArr.get(0).get("username").asText());
         mockServer.verify();
     }
 
