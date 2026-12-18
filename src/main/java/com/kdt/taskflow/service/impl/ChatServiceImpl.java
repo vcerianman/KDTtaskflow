@@ -60,14 +60,14 @@ public class ChatServiceImpl implements ChatService {
 
     static final int MAX_HISTORY_MESSAGES = 4;
     static final int MAX_MESSAGE_CHARS = 350;
-    static final int MAX_REQUESTS_PER_MINUTE = 10;
+    static final int MAX_REQUESTS_PER_MINUTE = 20;
     static final int MAX_TOOL_RESULTS = 5;
     static final int MAX_USER_TOOL_RESULTS = 10;
     private static final int MAX_TOOL_ROUNDS = 2;
     private static final int MAX_TOOL_CALLS_PER_TURN = 3;
     private static final int MAX_TOOL_TEXT_CHARS = 120;
     private static final Duration RATE_LIMIT_WINDOW = Duration.ofMinutes(1);
-    private static final int GROQ_MAX_TOKENS = 350;
+    private static final int GROQ_MAX_TOKENS = 250;
 
     private static final Map<String, String> PUBLIC_ROUTES = Map.ofEntries(
             Map.entry("/", "Go to Home"),
